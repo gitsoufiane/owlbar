@@ -1,0 +1,45 @@
+# 🦉 Owlbar
+
+A tiny macOS menu bar status owl: CPU, RAM, disk and GPU at a glance, and it keeps your Mac awake.
+
+## Features
+
+- Four compact columns: CPU, RAM, disk and GPU use in percent, updated every second.
+- High values change colour:
+
+  | Value | Orange | Red |
+  |---|---|---|
+  | CPU, RAM, GPU | from 70% | from 90% |
+  | Disk | from 85% | from 95% |
+
+- **Keep Mac Awake:** stops the display and the Mac from sleeping when idle. An owl shows in the menu bar while it is on. It is off again after the app restarts.
+- **Start at Login**.
+
+Click the values in the menu bar to open the menu.
+
+## Requirements
+
+- A Mac with Apple silicon
+- macOS 14 or later
+- Xcode or its command line tools, to build
+
+Tested only on an M4 Pro with macOS 27.
+
+## Build and install
+
+```bash
+git clone https://github.com/gitsoufiane/owlbar.git
+cd owlbar
+bash SwiftStats/build.sh
+cp -R SwiftStats/Owlbar.app /Applications/
+open /Applications/Owlbar.app
+```
+
+The build script also runs a self-test. The test needs live CPU, RAM, disk and GPU readings.
+
+## Notes
+
+- GPU use comes from an undocumented macOS value. A macOS update can change it, and Owlbar then shows `--%`.
+- RAM is app memory, wired and compressed, like "Memory Used" in Activity Monitor.
+- Disk is the used space on your data volume.
+- The app is signed only for local use, so build it yourself.
