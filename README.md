@@ -25,7 +25,20 @@ Click the values in the menu bar to open the menu.
 
 Tested only on an M4 Pro with macOS 27.
 
-## Build and install
+## Install
+
+```bash
+brew install gitsoufiane/tap/owlbar
+owlbar
+```
+
+`owlbar` copies the app to `/Applications` and starts it. Homebrew builds it on your Mac, so Xcode or its command line tools are needed. Homebrew may ask you to trust the tap.
+
+## Updates
+
+Owlbar asks GitHub once a day for a newer release. The menu then shows **Update to x.y.z**; nothing is installed until you click it. The click runs `brew update` and `brew upgrade`, then restarts the app.
+
+## Build from source
 
 ```bash
 git clone https://github.com/gitsoufiane/owlbar.git
