@@ -3,12 +3,13 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 app=Owlbar.app
+version="${OWLBAR_VERSION:-$(cat ../VERSION)}"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 iconset="$(mktemp -d)/AppIcon.iconset"
 swift icon/make_icon.swift "$iconset"
 iconutil -c icns "$iconset" -o "$app/Contents/Resources/AppIcon.icns"
-cat > "$app/Contents/Info.plist" <<'EOF'
+cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -18,13 +19,13 @@ cat > "$app/Contents/Info.plist" <<'EOF'
   <key>CFBundleExecutable</key><string>Owlbar</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.0</string>
-  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleShortVersionString</key><string>$version</string>
+  <key>CFBundleVersion</key><string>$version</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
 </dict>
 </plist>
 EOF
-swiftc -O -warnings-as-errors -target arm64-apple-macosx14.0 Sampler.swift main.swift -o "$app/Contents/MacOS/Owlbar"
+swiftc -O -warnings-as-errors -target arm64-apple-macosx14.0 Sampler.swift Updater.swift main.swift -o "$app/Contents/MacOS/Owlbar"
 codesign --force --sign - "$app"
-"$app/Contents/MacOS/Owlbar" --self-test
+[ -n "${OWLBAR_SKIP_SELF_TEST:-}" ] || "$app/Contents/MacOS/Owlbar" --self-test

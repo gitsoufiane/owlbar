@@ -73,10 +73,12 @@ struct KeepAwake {
     }
 }
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var keepAwake = KeepAwake()
     private let awakeItem = NSMenuItem(title: "Keep Mac Awake", action: #selector(toggleAwake), keyEquivalent: "")
     private let sampler = Sampler()
+    private let updater = Updater()
     private var item: NSStatusItem!
     private var shown: Stats?
     private let loginItem = NSMenuItem(title: "Start at Login", action: #selector(toggleLogin), keyEquivalent: "")
@@ -90,6 +92,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(awakeItem)
         loginItem.target = self
         menu.addItem(loginItem)
+        menu.addItem(updater.item)
+        updater.start()
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit Owlbar", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         item.menu = menu
@@ -183,6 +187,9 @@ func selfTest() {
     precondition(!image(for: Stats(cpu: 70), awake: false).isTemplate)
     precondition(!image(for: Stats(cpu: 5), awake: true).isTemplate)
 
+    precondition(isNewer("1.10.0", than: "1.9.0") && !isNewer("1.0.0", than: "1.0.0"))
+    precondition(releaseVersion(fromTag: "v1.2.0") == "1.2.0" && releaseVersion(fromTag: "1.2.0") == nil && releaseVersion(fromTag: "v1.2; rm") == nil)
+
     let sampler = Sampler()
     _ = sampler.sample()
     Thread.sleep(forTimeInterval: 1)
@@ -198,8 +205,10 @@ if CommandLine.arguments.contains("--self-test") {
     exit(0)
 }
 
-let app = NSApplication.shared
-let delegate = AppDelegate()
-app.delegate = delegate
-app.setActivationPolicy(.accessory)
-app.run()
+MainActor.assumeIsolated {
+    let app = NSApplication.shared
+    let delegate = AppDelegate()
+    app.delegate = delegate
+    app.setActivationPolicy(.accessory)
+    app.run()
+}
