@@ -2,15 +2,22 @@ import AppKit
 import IOKit.pwr_mgt
 import ServiceManagement
 
-func columns(_ stats: Stats) -> [(name: String, value: String, load: Int?)] {
-    [("CPU", stats.cpu), ("RAM", stats.ram), ("DISK", stats.disk), ("GPU", stats.gpu)]
-        .map { name, load in (name, load.map { "\($0)%" } ?? "--%", load) }
+// Wide enough for "100%".
+let columnWidth: CGFloat = 34
+let valueFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+
+func columns(_ stats: Stats) -> [(name: String, value: String, color: NSColor?)] {
+    // A full disk changes slowly and is normal far longer, so its limits are higher.
+    [("CPU", stats.cpu, 70, 90), ("RAM", stats.ram, 70, 90), ("DISK", stats.disk, 85, 95), ("GPU", stats.gpu, 70, 90)]
+        .map { name, load, orange, red in
+            (name, load.map { "\($0)%" } ?? "--%", warningColor(for: load, orange: orange, red: red))
+        }
 }
 
 /// The colour of a high value; nil keeps the menu bar's own colour.
-func warningColor(for load: Int?) -> NSColor? {
-    guard let load, load >= 70 else { return nil }
-    return load >= 90 ? .systemRed : .systemOrange
+func warningColor(for load: Int?, orange: Int, red: Int) -> NSColor? {
+    guard let load, load >= orange else { return nil }
+    return load >= red ? .systemRed : .systemOrange
 }
 
 /// Four two-line columns, after an owl while the Mac is kept awake.
@@ -18,11 +25,10 @@ func warningColor(for load: Int?) -> NSColor? {
 /// so the image is a template only while there is no owl and no high value.
 func image(for stats: Stats, awake: Bool) -> NSImage {
     let fields = columns(stats)
-    let width: CGFloat = 30
-    let colored = awake || fields.contains { warningColor(for: $0.load) != nil }
+    let colored = awake || fields.contains { $0.color != nil }
     let ink = colored ? NSColor.labelColor : NSColor.black
     let start: CGFloat = awake ? 26 : 0
-    let size = NSSize(width: start + width * CGFloat(fields.count), height: 22)
+    let size = NSSize(width: start + columnWidth * CGFloat(fields.count), height: 22)
     let image = NSImage(size: size, flipped: false) { _ in
         if awake {
             let owl = "🦉"
@@ -36,12 +42,12 @@ func image(for stats: Stats, awake: Bool) -> NSImage {
         ]
         for (index, field) in fields.enumerated() {
             let value: [NSAttributedString.Key: Any] = [
-                .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold),
-                .foregroundColor: warningColor(for: field.load) ?? ink,
+                .font: valueFont,
+                .foregroundColor: field.color ?? ink,
             ]
             for (text, attributes, baseline) in [(field.name, label, 12.0), (field.value, value, 0.0)] {
-                let inset = (width - text.size(withAttributes: attributes).width) / 2
-                let origin = NSPoint(x: start + CGFloat(index) * width + inset, y: baseline)
+                let inset = (columnWidth - text.size(withAttributes: attributes).width) / 2
+                let origin = NSPoint(x: start + CGFloat(index) * columnWidth + inset, y: baseline)
                 text.draw(at: origin, withAttributes: attributes)
             }
         }
@@ -164,8 +170,15 @@ func selfTest() {
 
     precondition(image(for: Stats(), awake: true).size.width == image(for: Stats(), awake: false).size.width + 26)
 
-    precondition(warningColor(for: nil) == nil && warningColor(for: 69) == nil)
-    precondition(warningColor(for: 70) == .systemOrange && warningColor(for: 90) == .systemRed)
+    func colors(_ load: Int?) -> [NSColor?] {
+        columns(Stats(cpu: load, ram: load, disk: load, gpu: load)).map(\.color)
+    }
+    precondition(colors(nil) == [nil, nil, nil, nil] && colors(69) == [nil, nil, nil, nil])
+    precondition(colors(70) == [.systemOrange, .systemOrange, nil, .systemOrange])
+    precondition(colors(85) == [.systemOrange, .systemOrange, .systemOrange, .systemOrange])
+    precondition(colors(90) == [.systemRed, .systemRed, .systemOrange, .systemRed])
+    precondition(colors(95) == [.systemRed, .systemRed, .systemRed, .systemRed])
+    precondition("100%".size(withAttributes: [.font: valueFont]).width < columnWidth)
     precondition(image(for: Stats(cpu: 69), awake: false).isTemplate)
     precondition(!image(for: Stats(cpu: 70), awake: false).isTemplate)
     precondition(!image(for: Stats(cpu: 5), awake: true).isTemplate)
