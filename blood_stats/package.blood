@@ -1,0 +1,13 @@
+Package {
+    name: "blood_stats"
+    version: "0.1.0"
+    entry: "blood_stats.main"
+    ffi: .Some { value: Ffi {
+        symbols: ["blood_stats_*"]
+        macos: Link {
+            c_sources: ["status_item.m"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["AppKit", "Foundation", "IOKit"]
+        }
+    } }
+}
