@@ -26,6 +26,6 @@ cat > "$app/Contents/Info.plist" <<EOF
 </dict>
 </plist>
 EOF
-swiftc -O -warnings-as-errors -target arm64-apple-macosx14.0 Sampler.swift Updater.swift main.swift -o "$app/Contents/MacOS/Owlbar"
+swiftc -O -warnings-as-errors -target arm64-apple-macosx14.0 Sampler.swift Processes.swift Updater.swift main.swift -o "$app/Contents/MacOS/Owlbar"
 codesign --force --sign - "$app"
 [ -n "${OWLBAR_SKIP_SELF_TEST:-}" ] || "$app/Contents/MacOS/Owlbar" --self-test

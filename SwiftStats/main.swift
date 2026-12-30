@@ -79,6 +79,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let awakeItem = NSMenuItem(title: "Keep Mac Awake", action: #selector(toggleAwake), keyEquivalent: "")
     private let sampler = Sampler()
     private let updater = Updater()
+    private let processSampler = ProcessSampler()
+    private lazy var topCPU = TopMenu(title: "Top CPU", sampler: processSampler, order: { $0.cpu > $1.cpu }) {
+        "\($0.cpu.formatted(.number.precision(.fractionLength(1))))%"
+    }
+    private lazy var topMemory = TopMenu(title: "Top Memory", sampler: processSampler, order: { $0.memory > $1.memory }) {
+        ByteCountFormatter.string(fromByteCount: Int64($0.memory), countStyle: .memory)
+    }
     private var item: NSStatusItem!
     private var shown: Stats?
     private let loginItem = NSMenuItem(title: "Start at Login", action: #selector(toggleLogin), keyEquivalent: "")
@@ -88,6 +95,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let menu = NSMenu()
         menu.delegate = self
+        menu.addItem(topCPU.item)
+        menu.addItem(topMemory.item)
+        menu.addItem(.separator())
         awakeItem.target = self
         menu.addItem(awakeItem)
         loginItem.target = self
@@ -106,6 +116,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func update() {
+        processSampler.refresh()
         let stats = sampler.sample()
         if stats != shown { show(stats) }
     }
@@ -189,6 +200,47 @@ func selfTest() {
 
     precondition(isNewer("1.10.0", than: "1.9.0") && !isNewer("1.0.0", than: "1.0.0"))
     precondition(releaseVersion(fromTag: "v1.2.0") == "1.2.0" && releaseVersion(fromTag: "1.2.0") == nil && releaseVersion(fromTag: "v1.2; rm") == nil)
+
+    let processSampler = ProcessSampler()
+    processSampler.refresh()
+    precondition(!processSampler.processes.contains { $0.pid == getpid() })
+    precondition(processSampler.processes.allSatisfy { $0.pid > 0 && $0.started > 0 })
+    func spawn(_ path: String, _ arguments: [String]) -> Process {
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: path)
+        child.arguments = arguments
+        child.standardOutput = FileHandle.nullDevice
+        child.standardError = FileHandle.nullDevice
+        do { try child.run() } catch { preconditionFailure("cannot start \(path): \(error)") }
+        return child
+    }
+    // Stop test children before any assertion, so a failure does not leave them running.
+    let sleeper = spawn("/bin/sleep", ["30"])
+    processSampler.refresh(force: true)
+    let sleeping = processSampler.processes.first(where: { $0.pid == sleeper.processIdentifier })
+    let sleepStopped = sleeping.map { stop($0, force: false) } ?? false
+    if sleeping == nil { kill(sleeper.processIdentifier, SIGKILL) }
+    sleeper.waitUntilExit()
+    guard let sleeping else { preconditionFailure("sleep is not in the process list") }
+    let sleepGone = !stillRunning(sleeping)
+    let sleepInfo = sleeping.command == "sleep" && sleeping.memory > 0 && displayName(for: sleeping) == "sleep"
+    let fake = ProcessUse(pid: sleeping.pid, command: "sleep", cpu: 0, memory: 0, started: sleeping.started &+ 1)
+    let fakeGone = !stillRunning(fake)
+    precondition(sleepInfo)
+    precondition(sleepStopped && sleepGone && fakeGone)
+
+    let busy = spawn("/usr/bin/yes", [])
+    processSampler.refresh(force: true)
+    Thread.sleep(forTimeInterval: 0.5)
+    processSampler.refresh(force: true)
+    let worker = processSampler.processes.first(where: { $0.pid == busy.processIdentifier })
+    let workerStopped = worker.map { stop($0, force: true) } ?? false
+    if worker == nil { kill(busy.processIdentifier, SIGKILL) }
+    busy.waitUntilExit()
+    guard let worker else { preconditionFailure("yes is not in the process list") }
+    let workerGone = !stillRunning(worker)
+    precondition(worker.cpu > 50, "cpu: \(worker.cpu)")
+    precondition(workerStopped && workerGone)
 
     let sampler = Sampler()
     _ = sampler.sample()

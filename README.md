@@ -13,6 +13,7 @@ A tiny macOS menu bar status owl: CPU, RAM, disk and GPU at a glance, and it kee
   | Disk | from 85% | from 95% |
 
 - **Keep Mac Awake:** stops the display and the Mac from sleeping when idle. An owl shows in the menu bar while it is on. It is off again after the app restarts.
+- **Top CPU** and **Top Memory:** the five processes of your user that use the most. Click one to quit or force quit it. Apps show their icon. CPU is percent of one core, so it can be above 100%, and the lists refresh about every 2 seconds.
 - **Start at Login**.
 
 Click the values in the menu bar to open the menu.
