@@ -1,0 +1,486 @@
+import AppKit
+
+let fanHelperInstalledPath = "/Library/PrivilegedHelperTools/local.soufiane.owlbar.fan"
+let fanHelperSudoersPath = "/etc/sudoers.d/owlbar-fan"
+
+enum FanControlState: Equatable {
+    case automatic
+    case starting
+    case full
+    case stopping
+}
+
+func isValidUsername(_ username: String) -> Bool {
+    !username.isEmpty && username.range(of: #"^[a-zA-Z0-9._-]+$"#, options: .regularExpression) != nil
+}
+
+func shellQuote(_ value: String) -> String {
+    "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+}
+
+func appleScriptQuote(_ value: String) -> String {
+    let escaped = value
+        .replacingOccurrences(of: "\\", with: "\\\\")
+        .replacingOccurrences(of: "\"", with: "\\\"")
+    return "\"\(escaped)\""
+}
+
+func sudoersRule(username: String, helperPath: String = fanHelperInstalledPath) -> String? {
+    guard isValidUsername(username) else { return nil }
+    return "\(username) ALL=(root) NOPASSWD: \(helperPath) full, \(helperPath) auto"
+}
+
+func fanHelperInstallScript(
+    sourcePath: String,
+    username: String,
+    destinationPath: String = fanHelperInstalledPath,
+    sudoersPath: String = fanHelperSudoersPath
+) -> String? {
+    guard let rule = sudoersRule(username: username, helperPath: destinationPath) else { return nil }
+    let parent = URL(fileURLWithPath: destinationPath).deletingLastPathComponent().path
+    return [
+        "set -eu",
+        "tmp=$(mktemp /tmp/owlbar-fan-sudoers.XXXXXX)",
+        "trap 'rm -f \"$tmp\"' EXIT",
+        "install -d -m 755 -o root -g wheel \(shellQuote(parent))",
+        "install -m 755 -o root -g wheel \(shellQuote(sourcePath)) \(shellQuote(destinationPath))",
+        "printf '%s\\n' \(shellQuote(rule)) > \"$tmp\"",
+        "chown root:wheel \"$tmp\"",
+        "chmod 440 \"$tmp\"",
+        "/usr/sbin/visudo -cf \"$tmp\"",
+        "mv -f \"$tmp\" \(shellQuote(sudoersPath))",
+    ].joined(separator: "; ")
+}
+
+func fanHelperUninstallScript(
+    destinationPath: String = fanHelperInstalledPath,
+    sudoersPath: String = fanHelperSudoersPath
+) -> String {
+    "rm -f \(shellQuote(destinationPath)) \(shellQuote(sudoersPath))"
+}
+
+func fanHelperNeedsInstall(installedVersion: String?, bundledVersion: String, sudoAllowed: Bool) -> Bool {
+    !sudoAllowed || installedVersion != bundledVersion
+}
+
+func fanMenuTitle(snapshot: FanSnapshot?, state: FanControlState) -> String {
+    guard let snapshot else { return "Fan: Unavailable" }
+    let speed = snapshot.averageRPM.map { " (\(formatRPM($0)))" } ?? ""
+    switch state {
+    case .automatic: return "Fan: Auto\(speed)"
+    case .starting: return "Fan: Turning on…"
+    case .full: return "Fan: Full Power\(speed)"
+    case .stopping: return "Fan: Switching to Auto…"
+    }
+}
+
+private enum AdminScriptResult {
+    case ok
+    case cancelled
+    case failed(String)
+}
+
+private func runAdminScript(_ shellCommand: String) -> AdminScriptResult {
+    let process = Process()
+    let stderrPipe = Pipe()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+    process.arguments = ["-e", "do shell script \(appleScriptQuote(shellCommand)) with administrator privileges"]
+    process.standardOutput = FileHandle.nullDevice
+    process.standardError = stderrPipe
+    do {
+        try process.run()
+        process.waitUntilExit()
+    } catch {
+        return .failed(error.localizedDescription)
+    }
+    if process.terminationStatus == 0 {
+        return .ok
+    }
+    let message = String(data: stderrPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+        .trimmingCharacters(in: .whitespacesAndNewlines) ?? "Authorization failed."
+    if message.contains("(-128)") {
+        return .cancelled
+    }
+    return .failed(message)
+}
+
+private func commandOutput(_ path: String, _ arguments: [String]) -> (status: Int32, output: String)? {
+    let process = Process()
+    let pipe = Pipe()
+    process.executableURL = URL(fileURLWithPath: path)
+    process.arguments = arguments
+    process.standardOutput = pipe
+    process.standardError = FileHandle.nullDevice
+    do {
+        try process.run()
+        process.waitUntilExit()
+    } catch {
+        return nil
+    }
+    let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    return (process.terminationStatus, output)
+}
+
+/// Manages read-only SMC fan monitoring and the locked-down root helper for Full Power vs Automatic.
+@MainActor
+final class FanController: NSObject, NSMenuDelegate {
+    let item = NSMenuItem(title: "Fan", action: nil, keyEquivalent: "")
+    var onStateChange: (() -> Void)?
+
+    private let smc = SMCClient()
+    private let bundledVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+    private let bundledHelperPath = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/OwlbarFan").path
+
+    private(set) var state: FanControlState = .automatic
+    private var snapshot: FanSnapshot?
+    private var helperProcess: Process?
+    private var helperInput: FileHandle?
+    private var stdoutRemainder = ""
+    private var stderrText = ""
+    private var lastHelperError: String?
+    private var stopRequested = false
+    private var isSubmenuOpen = false
+    private var isBusyAuthorizing = false
+
+    var isFullPowerActive: Bool {
+        state == .full
+    }
+
+    override init() {
+        super.init()
+        let submenu = NSMenu(title: "Fan")
+        submenu.delegate = self
+        submenu.autoenablesItems = false
+        item.submenu = submenu
+        refresh(force: true)
+    }
+
+    func refresh(force: Bool = false) {
+        guard force || isSubmenuOpen || state != .automatic else { return }
+        snapshot = smc?.fanSnapshot()
+        item.title = fanMenuTitle(snapshot: snapshot, state: state)
+        item.isEnabled = snapshot != nil
+        if isSubmenuOpen, let submenu = item.submenu {
+            rebuildSubmenu(submenu)
+        }
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        refresh(force: true)
+        rebuildSubmenu(menu)
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        isSubmenuOpen = true
+        refresh(force: true)
+        rebuildSubmenu(menu)
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        isSubmenuOpen = false
+    }
+
+    private func rebuildSubmenu(_ menu: NSMenu) {
+        menu.removeAllItems()
+        guard let snapshot else {
+            let unavailable = NSMenuItem(title: "No fans detected", action: nil, keyEquivalent: "")
+            unavailable.isEnabled = false
+            menu.addItem(unavailable)
+            return
+        }
+
+        for fan in snapshot.fans {
+            let title = "Fan \(fan.index + 1) — \(formatRPM(fan.actual)) / \(formatRPM(fan.max))"
+            let reading = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            reading.isEnabled = false
+            reading.attributedTitle = NSAttributedString(
+                string: title,
+                attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .regular)]
+            )
+            menu.addItem(reading)
+        }
+
+        menu.addItem(.separator())
+
+        let autoItem = NSMenuItem(title: "Automatic", action: #selector(chooseAutomatic), keyEquivalent: "")
+        autoItem.target = self
+        autoItem.state = state == .automatic ? .on : .off
+        autoItem.isEnabled = !isBusyAuthorizing && state != .stopping
+        menu.addItem(autoItem)
+
+        let fullTitle: String
+        switch state {
+        case .starting: fullTitle = "Full Power (starting…)"
+        default: fullTitle = "Full Power"
+        }
+        let fullItem = NSMenuItem(title: fullTitle, action: #selector(chooseFullPower), keyEquivalent: "")
+        fullItem.target = self
+        fullItem.state = (state == .full || state == .starting) ? .on : .off
+        fullItem.isEnabled = !isBusyAuthorizing && state != .starting && state != .stopping
+        menu.addItem(fullItem)
+
+        if FileManager.default.isExecutableFile(atPath: fanHelperInstalledPath) {
+            menu.addItem(.separator())
+            let uninstallItem = NSMenuItem(title: "Uninstall Fan Helper…", action: #selector(chooseUninstall), keyEquivalent: "")
+            uninstallItem.target = self
+            uninstallItem.isEnabled = !isBusyAuthorizing
+            menu.addItem(uninstallItem)
+        }
+    }
+
+    @objc private func chooseAutomatic() {
+        setAutomatic()
+    }
+
+    @objc private func chooseFullPower() {
+        guard !isBusyAuthorizing, state == .automatic else { return }
+        guard smc?.fanSnapshot() != nil else { return }
+        guard FileManager.default.isExecutableFile(atPath: bundledHelperPath) else {
+            tell("Fan helper is missing from Owlbar.app.", "Rebuild or reinstall Owlbar and try again.")
+            return
+        }
+
+        isBusyAuthorizing = true
+        refresh(force: true)
+        Task {
+            let installedVersion = await Task.detached { installedFanHelperVersion() }.value
+            let sudoAllowed = await Task.detached { isFanHelperSudoAllowed() }.value
+            if fanHelperNeedsInstall(installedVersion: installedVersion, bundledVersion: bundledVersion, sudoAllowed: sudoAllowed) {
+                let updating = installedVersion != nil
+                guard confirmInstall(updating: updating) else {
+                    isBusyAuthorizing = false
+                    refresh(force: true)
+                    return
+                }
+                guard let script = fanHelperInstallScript(sourcePath: bundledHelperPath, username: NSUserName()) else {
+                    isBusyAuthorizing = false
+                    refresh(force: true)
+                    tell("Could not prepare fan helper setup.", "Invalid username for sudoers configuration.")
+                    return
+                }
+                let result = await Task.detached { runAdminScript(script) }.value
+                switch result {
+                case .ok:
+                    break
+                case .cancelled:
+                    isBusyAuthorizing = false
+                    refresh(force: true)
+                    return
+                case let .failed(message):
+                    isBusyAuthorizing = false
+                    refresh(force: true)
+                    tell("Could not install fan helper.", message)
+                    return
+                }
+            }
+            isBusyAuthorizing = false
+            startFullPowerHelper()
+        }
+    }
+
+    @objc private func chooseUninstall() {
+        guard !isBusyAuthorizing else { return }
+        let alert = NSAlert()
+        alert.messageText = "Uninstall Fan Helper?"
+        alert.informativeText = "This returns the fan to Automatic and removes \(fanHelperInstalledPath) and \(fanHelperSudoersPath)."
+        alert.addButton(withTitle: "Uninstall").hasDestructiveAction = true
+        alert.addButton(withTitle: "Cancel")
+        NSApp.activate()
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        if state != .automatic || helperProcess != nil {
+            stopSynchronously()
+        }
+        isBusyAuthorizing = true
+        refresh(force: true)
+        let script = fanHelperUninstallScript()
+        Task {
+            let result = await Task.detached { runAdminScript(script) }.value
+            isBusyAuthorizing = false
+            refresh(force: true)
+            if case let .failed(message) = result {
+                tell("Could not uninstall fan helper.", message)
+            }
+        }
+    }
+
+    private func confirmInstall(updating: Bool) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = updating ? "Update Fan Helper?" : "Set up Fan Control?"
+        alert.informativeText = "macOS requires root access to change fan speed. Owlbar will ask for your admin password once to install a small helper at \(fanHelperInstalledPath) allowed only to switch between Full Power and Automatic.\n\nYou can uninstall it anytime from the Fan menu."
+        alert.addButton(withTitle: updating ? "Update" : "Continue")
+        alert.addButton(withTitle: "Cancel")
+        NSApp.activate()
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    private func startFullPowerHelper() {
+        guard helperProcess == nil else { return }
+        let process = Process()
+        let inputPipe = Pipe()
+        let outputPipe = Pipe()
+        let errorPipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+        process.arguments = ["-n", fanHelperInstalledPath, "full"]
+        process.standardInput = inputPipe
+        process.standardOutput = outputPipe
+        process.standardError = errorPipe
+
+        stopRequested = false
+        lastHelperError = nil
+        stdoutRemainder = ""
+        stderrText = ""
+        state = .starting
+        onStateChange?()
+        refresh(force: true)
+
+        outputPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            guard !data.isEmpty else {
+                handle.readabilityHandler = nil
+                return
+            }
+            let text = String(decoding: data, as: UTF8.self)
+            Task { @MainActor [weak self] in
+                self?.handleHelperOutput(text)
+            }
+        }
+
+        errorPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            guard !data.isEmpty else {
+                handle.readabilityHandler = nil
+                return
+            }
+            let text = String(decoding: data, as: UTF8.self)
+            Task { @MainActor [weak self] in
+                self?.stderrText.append(text)
+            }
+        }
+
+        process.terminationHandler = { [weak self] finished in
+            let status = finished.terminationStatus
+            outputPipe.fileHandleForReading.readabilityHandler = nil
+            errorPipe.fileHandleForReading.readabilityHandler = nil
+            let remainingOut = String(decoding: outputPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            let remainingErr = String(decoding: errorPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            Task { @MainActor [weak self] in
+                self?.handleHelperExit(status: status, remainingOut: remainingOut, remainingErr: remainingErr)
+            }
+        }
+
+        do {
+            try process.run()
+            helperProcess = process
+            helperInput = inputPipe.fileHandleForWriting
+        } catch {
+            outputPipe.fileHandleForReading.readabilityHandler = nil
+            errorPipe.fileHandleForReading.readabilityHandler = nil
+            state = .automatic
+            onStateChange?()
+            refresh(force: true)
+            tell("Could not start fan helper.", error.localizedDescription)
+        }
+    }
+
+    private func handleHelperOutput(_ chunk: String) {
+        stdoutRemainder.append(chunk)
+        while let newline = stdoutRemainder.firstIndex(of: "\n") {
+            let line = String(stdoutRemainder[..<newline]).trimmingCharacters(in: .whitespacesAndNewlines)
+            stdoutRemainder.removeSubrange(...newline)
+            if line == "STATE starting" {
+                if !stopRequested { state = .starting }
+            } else if line == "STATE full" {
+                if !stopRequested { state = .full }
+            } else if line == "STATE auto" {
+                state = .automatic
+            } else if line.hasPrefix("ERROR ") {
+                lastHelperError = String(line.dropFirst(6))
+            }
+        }
+        onStateChange?()
+        refresh(force: true)
+    }
+
+    private func handleHelperExit(status: Int32, remainingOut: String, remainingErr: String) {
+        if !remainingOut.isEmpty {
+            handleHelperOutput(remainingOut)
+        }
+        if !remainingErr.isEmpty {
+            stderrText.append(remainingErr)
+        }
+        let wasStopping = stopRequested
+        let errorMessage = lastHelperError ?? stderrText.trimmingCharacters(in: .whitespacesAndNewlines)
+        try? helperInput?.close()
+        helperInput = nil
+        helperProcess = nil
+        stopRequested = false
+        state = .automatic
+        onStateChange?()
+        refresh(force: true)
+
+        if !wasStopping && status != 0 {
+            let detail = errorMessage.isEmpty ? "Helper exited with status \(status)." : errorMessage
+            tell("Could not turn fan to Full Power.", detail)
+        }
+    }
+
+    func setAutomatic() {
+        guard let input = helperInput else {
+            if helperProcess == nil {
+                state = .automatic
+                onStateChange?()
+                refresh(force: true)
+            }
+            return
+        }
+        stopRequested = true
+        state = .stopping
+        onStateChange?()
+        refresh(force: true)
+        try? input.write(contentsOf: Data("auto\n".utf8))
+        try? input.close()
+        helperInput = nil
+    }
+
+    /// Used on app quit and system sleep so the helper restores Automatic before the process ends.
+    func stopSynchronously() {
+        let process = helperProcess
+        setAutomatic()
+        guard let process else { return }
+        let deadline = Date().addingTimeInterval(3)
+        while process.isRunning && Date() < deadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+        }
+        if process.isRunning {
+            _ = commandOutput("/usr/bin/sudo", ["-n", fanHelperInstalledPath, "auto"])
+        }
+    }
+
+    private func tell(_ message: String, _ detail: String = "") {
+        let alert = NSAlert()
+        alert.messageText = message
+        alert.informativeText = detail
+        NSApp.activate()
+        alert.runModal()
+    }
+}
+
+private func installedFanHelperVersion() -> String? {
+    guard FileManager.default.isExecutableFile(atPath: fanHelperInstalledPath),
+          let result = commandOutput(fanHelperInstalledPath, ["version"]),
+          result.status == 0,
+          !result.output.isEmpty
+    else { return nil }
+    return result.output
+}
+
+private func isFanHelperSudoAllowed() -> Bool {
+    guard let full = commandOutput("/usr/bin/sudo", ["-n", "-l", fanHelperInstalledPath, "full"]),
+          full.status == 0,
+          let auto = commandOutput("/usr/bin/sudo", ["-n", "-l", fanHelperInstalledPath, "auto"]),
+          auto.status == 0
+    else { return false }
+    return true
+}

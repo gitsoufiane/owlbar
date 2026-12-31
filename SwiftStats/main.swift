@@ -20,14 +20,16 @@ func warningColor(for load: Int?, orange: Int, red: Int) -> NSColor? {
     return load >= red ? .systemRed : .systemOrange
 }
 
-/// Four two-line columns, after an owl while the Mac is kept awake.
+/// Four two-line columns, after an owl while the Mac is kept awake and a fan icon at full power.
 /// A template image follows the menu bar's light or dark colour but drops all colours,
-/// so the image is a template only while there is no owl and no high value.
-func image(for stats: Stats, awake: Bool) -> NSImage {
+/// so the image is a template only while there are no status icons and no high values.
+func image(for stats: Stats, awake: Bool, fanFull: Bool = false) -> NSImage {
     let fields = columns(stats)
-    let colored = awake || fields.contains { $0.color != nil }
+    let colored = awake || fanFull || fields.contains { $0.color != nil }
     let ink = colored ? NSColor.labelColor : NSColor.black
-    let start: CGFloat = awake ? 26 : 0
+    let owlWidth: CGFloat = awake ? 26 : 0
+    let fanWidth: CGFloat = fanFull ? 22 : 0
+    let start = owlWidth + fanWidth
     let size = NSSize(width: start + columnWidth * CGFloat(fields.count), height: 22)
     let image = NSImage(size: size, flipped: false) { _ in
         if awake {
@@ -35,6 +37,19 @@ func image(for stats: Stats, awake: Bool) -> NSImage {
             let font: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 19)]
             let owlSize = owl.size(withAttributes: font)
             owl.draw(at: NSPoint(x: 0, y: (22 - owlSize.height) / 2), withAttributes: font)
+        }
+        if fanFull,
+           let base = NSImage(systemSymbolName: "fan.fill", accessibilityDescription: "Fan Full Power") {
+            let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
+                .applying(.init(paletteColors: [.systemCyan]))
+            let symbol = base.withSymbolConfiguration(config) ?? base
+            let rect = NSRect(
+                x: owlWidth + (fanWidth - symbol.size.width) / 2,
+                y: (22 - symbol.size.height) / 2,
+                width: symbol.size.width,
+                height: symbol.size.height
+            )
+            symbol.draw(in: rect)
         }
         let label: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 8, weight: .medium),
@@ -79,6 +94,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let awakeItem = NSMenuItem(title: "Keep Mac Awake", action: #selector(toggleAwake), keyEquivalent: "")
     private let sampler = Sampler()
     private let updater = Updater()
+    private let fanController = FanController()
     private let processSampler = ProcessSampler()
     private lazy var topCPU = TopMenu(title: "Top CPU", sampler: processSampler, order: { $0.cpu > $1.cpu }) {
         "\($0.cpu.formatted(.number.precision(.fractionLength(1))))%"
@@ -88,6 +104,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     private var item: NSStatusItem!
     private var shown: Stats?
+    private var isMainMenuOpen = false
     private let loginItem = NSMenuItem(title: "Start at Login", action: #selector(toggleLogin), keyEquivalent: "")
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -98,6 +115,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(topCPU.item)
         menu.addItem(topMemory.item)
         menu.addItem(.separator())
+        fanController.onStateChange = { [weak self] in
+            guard let self, let shown = self.shown else { return }
+            self.show(shown)
+        }
+        menu.addItem(fanController.item)
         awakeItem.target = self
         menu.addItem(awakeItem)
         loginItem.target = self
@@ -108,6 +130,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(withTitle: "Quit Owlbar", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         item.menu = menu
 
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(willSleep), name: NSWorkspace.willSleepNotification, object: nil
+        )
+
         update()
         let timer = Timer(timeInterval: 1, target: self, selector: #selector(update), userInfo: nil, repeats: true)
         timer.tolerance = 0.2
@@ -115,8 +141,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         RunLoop.main.add(timer, forMode: .common)
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        fanController.stopSynchronously()
+    }
+
+    @objc private func willSleep() {
+        fanController.stopSynchronously()
+    }
+
     @objc private func update() {
         processSampler.refresh()
+        fanController.refresh(force: isMainMenuOpen)
         let stats = sampler.sample()
         if stats != shown { show(stats) }
     }
@@ -124,19 +159,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func show(_ stats: Stats) {
         guard let button = item.button else { return }
         shown = stats
-        button.image = image(for: stats, awake: keepAwake.isOn)
+        let fanFull = fanController.isFullPowerActive
+        button.image = image(for: stats, awake: keepAwake.isOn, fanFull: fanFull)
         var summary = columns(stats).map { "\($0.name) \($0.value)" }.joined(separator: "  ")
+        if fanFull { summary = "Fan Full Power  " + summary }
         if keepAwake.isOn { summary = "Keep Mac Awake on  " + summary }
         button.toolTip = summary
         button.setAccessibilityLabel(summary)
     }
 
     func menuWillOpen(_ menu: NSMenu) {
+        isMainMenuOpen = true
+        fanController.refresh(force: true)
         switch SMAppService.mainApp.status {
         case .enabled: loginItem.state = .on
         case .requiresApproval: loginItem.state = .mixed
         default: loginItem.state = .off
         }
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        isMainMenuOpen = false
     }
 
     @objc private func toggleAwake() {
@@ -184,6 +227,8 @@ func selfTest() {
     precondition(columns(Stats(cpu: 5, gpu: 100)).map(\.value) == ["5%", "--%", "--%", "100%"])
 
     precondition(image(for: Stats(), awake: true).size.width == image(for: Stats(), awake: false).size.width + 26)
+    precondition(image(for: Stats(), awake: false, fanFull: true).size.width == image(for: Stats(), awake: false).size.width + 22)
+    precondition(image(for: Stats(), awake: true, fanFull: true).size.width == image(for: Stats(), awake: false).size.width + 48)
 
     func colors(_ load: Int?) -> [NSColor?] {
         columns(Stats(cpu: load, ram: load, disk: load, gpu: load)).map(\.color)
@@ -197,6 +242,36 @@ func selfTest() {
     precondition(image(for: Stats(cpu: 69), awake: false).isTemplate)
     precondition(!image(for: Stats(cpu: 70), awake: false).isTemplate)
     precondition(!image(for: Stats(cpu: 5), awake: true).isTemplate)
+    precondition(!image(for: Stats(cpu: 5), awake: false, fanFull: true).isTemplate)
+
+    precondition(MemoryLayout<SMCKeyData>.size == 80)
+    precondition(decodeFourCC(fourCC("F0Ac")) == "F0Ac")
+    precondition(decodeFloatLE(encodeFloatLE(5777.0)) == 5777.0)
+    precondition(decodeFloatLE([0, 0]) == nil)
+    precondition(isValidUsername("soufiane") && isValidUsername("a.b_c-1"))
+    precondition(!isValidUsername("") && !isValidUsername("a b") && !isValidUsername("a;rm"))
+    precondition(shellQuote("a'b") == "'a'\\''b'")
+    precondition(appleScriptQuote("a\\\"b") == "\"a\\\\\\\"b\"")
+    precondition(
+        sudoersRule(username: "alice")
+            == "alice ALL=(root) NOPASSWD: /Library/PrivilegedHelperTools/local.soufiane.owlbar.fan full, /Library/PrivilegedHelperTools/local.soufiane.owlbar.fan auto"
+    )
+    precondition(sudoersRule(username: "bad user") == nil)
+    precondition(fanHelperInstallScript(sourcePath: "/tmp/Owlbar Fan", username: "alice")?.contains("'/tmp/Owlbar Fan'") == true)
+    precondition(fanHelperInstallScript(sourcePath: "/tmp/OwlbarFan", username: "bad user") == nil)
+    precondition(!fanHelperNeedsInstall(installedVersion: "1.1.0", bundledVersion: "1.1.0", sudoAllowed: true))
+    precondition(fanHelperNeedsInstall(installedVersion: "1.0.0", bundledVersion: "1.1.0", sudoAllowed: true))
+    precondition(fanHelperNeedsInstall(installedVersion: "1.1.0", bundledVersion: "1.1.0", sudoAllowed: false))
+    precondition(fanHelperNeedsInstall(installedVersion: nil, bundledVersion: "1.1.0", sudoAllowed: false))
+    let sampleFans = FanSnapshot(
+        fans: [FanReading(index: 0, actual: 3316, min: 1350, max: 5777, target: 3306, mode: 0)],
+        testMode: 0
+    )
+    precondition(fanMenuTitle(snapshot: nil, state: .automatic) == "Fan: Unavailable")
+    precondition(fanMenuTitle(snapshot: sampleFans, state: .automatic).contains("Auto"))
+    precondition(fanMenuTitle(snapshot: sampleFans, state: .full).contains("Full Power"))
+    precondition(fanMenuTitle(snapshot: sampleFans, state: .starting) == "Fan: Turning on…")
+    precondition(fanMenuTitle(snapshot: sampleFans, state: .stopping) == "Fan: Switching to Auto…")
 
     precondition(isNewer("1.10.0", than: "1.9.0") && !isNewer("1.0.0", than: "1.0.0"))
     precondition(releaseVersion(fromTag: "v1.2.0") == "1.2.0" && releaseVersion(fromTag: "1.2.0") == nil && releaseVersion(fromTag: "v1.2; rm") == nil)
@@ -242,6 +317,37 @@ func selfTest() {
     precondition(worker.cpu > 50, "cpu: \(worker.cpu)")
     precondition(workerStopped && workerGone)
 
+    let helperURL = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/OwlbarFan")
+    let expectedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+    func runHelper(_ arguments: [String]) -> (status: Int32, output: String) {
+        let process = Process()
+        let out = Pipe()
+        process.executableURL = helperURL
+        process.arguments = arguments
+        process.standardOutput = out
+        process.standardError = FileHandle.nullDevice
+        do { try process.run() } catch { preconditionFailure("cannot start OwlbarFan: \(error)") }
+        process.waitUntilExit()
+        let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (process.terminationStatus, text)
+    }
+    let versionCheck = runHelper(["version"])
+    precondition(versionCheck.status == 0 && versionCheck.output == expectedVersion, "helper version: \(versionCheck)")
+    precondition(runHelper(["bogus"]).status == 2)
+    if geteuid() != 0 {
+        let unprivileged = runHelper(["auto"])
+        precondition(unprivileged.status == 1 && unprivileged.output.contains("root privileges required"), "auto: \(unprivileged)")
+    }
+
+    let fanSnapshot = SMCClient()?.fanSnapshot()
+    if let fanSnapshot {
+        precondition(!fanSnapshot.fans.isEmpty)
+        for fan in fanSnapshot.fans {
+            precondition(fan.max > 0 && fan.actual >= 0 && fan.actual <= fan.max * 1.5, "bad fan: \(fan)")
+        }
+    }
+
     let sampler = Sampler()
     _ = sampler.sample()
     Thread.sleep(forTimeInterval: 1)
@@ -249,7 +355,8 @@ func selfTest() {
     for value in [live.cpu, live.ram, live.disk, live.gpu] {
         precondition(value.map { (0...100).contains($0) } == true, "bad live value: \(live)")
     }
-    print("self-test ok: \(live)")
+    let fanLog = fanSnapshot.map { $0.fans.map { "F\($0.index)=\(Int($0.actual.rounded()))/\(Int($0.max.rounded()))" }.joined(separator: ",") } ?? "none"
+    print("self-test ok: \(live) fans: \(fanLog)")
 }
 
 if CommandLine.arguments.contains("--self-test") {

@@ -6,6 +6,9 @@ app=Owlbar.app
 version="${OWLBAR_VERSION:-$(cat ../VERSION)}"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+version_file="$(mktemp /tmp/owlbar-helper-version.XXXXXX.swift)"
+trap 'rm -f "$version_file"' EXIT
+printf 'let owlbarHelperVersion = "%s"\n' "$version" > "$version_file"
 iconset="$(mktemp -d)/AppIcon.iconset"
 swift icon/make_icon.swift "$iconset"
 iconutil -c icns "$iconset" -o "$app/Contents/Resources/AppIcon.icns"
@@ -26,6 +29,8 @@ cat > "$app/Contents/Info.plist" <<EOF
 </dict>
 </plist>
 EOF
-swiftc -O -warnings-as-errors -target arm64-apple-macosx14.0 Sampler.swift Processes.swift Updater.swift main.swift -o "$app/Contents/MacOS/Owlbar"
+swiftc -O -warnings-as-errors -target arm64-apple-macosx14.0 SMC.swift FanHelperMain.swift "$version_file" -o "$app/Contents/MacOS/OwlbarFan"
+swiftc -O -warnings-as-errors -target arm64-apple-macosx14.0 SMC.swift FanControl.swift Sampler.swift Processes.swift Updater.swift main.swift -o "$app/Contents/MacOS/Owlbar"
+codesign --force --sign - "$app/Contents/MacOS/OwlbarFan"
 codesign --force --sign - "$app"
 [ -n "${OWLBAR_SKIP_SELF_TEST:-}" ] || "$app/Contents/MacOS/Owlbar" --self-test
