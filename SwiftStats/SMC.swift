@@ -4,6 +4,7 @@ import IOKit
 private let smcCallFunction: UInt32 = 2
 private let smcReadKey: UInt8 = 5
 private let smcWriteKey: UInt8 = 6
+private let smcGetKeyFromIndex: UInt8 = 8
 private let smcGetKeyInfo: UInt8 = 9
 private let smcKeyNotFound: UInt8 = 132
 
@@ -133,6 +134,24 @@ struct FanSnapshot: Equatable {
     }
 }
 
+struct TemperatureSnapshot: Equatable {
+    let cpu: Double?
+    let gpu: Double?
+
+    var peak: Double? {
+        switch (cpu, gpu) {
+        case let (c?, g?): return max(c, g)
+        case let (c?, nil): return c
+        case let (nil, g?): return g
+        case (nil, nil): return nil
+        }
+    }
+}
+
+func formatTemp(_ celsius: Double) -> String {
+    "\(Int(celsius.rounded())) °C"
+}
+
 func formatRPM(_ rpm: Int) -> String {
     "\(rpm.formatted(.number.grouping(.automatic).precision(.fractionLength(0)))) RPM"
 }
@@ -143,6 +162,10 @@ func formatRPM(_ rpm: Float) -> String {
 
 final class SMCClient {
     private var connection: io_connect_t
+    private var discoveredSensors = false
+    private var cpuSummaryKey: UInt32?
+    private var cpuFallbackKeys: [UInt32] = []
+    private var gpuKeys: [UInt32] = []
 
     init?() {
         let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSMC"))
@@ -270,5 +293,88 @@ final class SMCClient {
             fans.append(FanReading(index: index, actual: actual, min: min, max: max, target: target, mode: mode))
         }
         return FanSnapshot(fans: fans, testMode: readUInt8("Ftst"))
+    }
+
+    private func readFloat(rawKey: UInt32) -> Float? {
+        var input = SMCKeyData()
+        input.key = rawKey
+        input.keyInfo.dataSize = 4
+        input.data8 = smcReadKey
+        let (status, output) = call(&input)
+        guard status == kIOReturnSuccess, output.result == 0 else { return nil }
+        let bytes = withUnsafeBytes(of: output.bytes) { Array($0.prefix(4)) }
+        return decodeFloatLE(bytes)
+    }
+
+    private func discoverTemperatureSensorsIfNeeded() {
+        guard !discoveredSensors else { return }
+        discoveredSensors = true
+
+        if let info = keyInfo("TCMz"), info.dataType == "flt ", info.dataSize == 4 {
+            cpuSummaryKey = fourCC("TCMz")
+        }
+
+        guard let keyCount = readKey("#KEY"), keyCount.bytes.count == 4 else { return }
+        let total = (UInt32(keyCount.bytes[0]) << 24)
+            | (UInt32(keyCount.bytes[1]) << 16)
+            | (UInt32(keyCount.bytes[2]) << 8)
+            | UInt32(keyCount.bytes[3])
+        guard total > 0, total <= 20_000 else { return }
+
+        let fltType = fourCC("flt ")
+        for index in 0..<total {
+            var keyInput = SMCKeyData()
+            keyInput.data8 = smcGetKeyFromIndex
+            keyInput.data32 = index
+            let (status, output) = call(&keyInput)
+            guard status == kIOReturnSuccess, output.result == 0 else { continue }
+            let name = decodeFourCC(output.key)
+            let isCPU = cpuSummaryKey == nil && name.hasPrefix("Tp")
+            let isGPU = name.hasPrefix("Tg")
+            guard isCPU || isGPU else { continue }
+
+            var infoInput = SMCKeyData()
+            infoInput.key = output.key
+            infoInput.data8 = smcGetKeyInfo
+            let (infoStatus, infoOutput) = call(&infoInput)
+            guard infoStatus == kIOReturnSuccess,
+                  infoOutput.result == 0,
+                  infoOutput.keyInfo.dataType == fltType,
+                  infoOutput.keyInfo.dataSize == 4
+            else { continue }
+
+            if isCPU {
+                cpuFallbackKeys.append(output.key)
+            } else {
+                gpuKeys.append(output.key)
+            }
+        }
+    }
+
+    private func validTemperature(_ value: Float?) -> Double? {
+        guard let value, value > 10, value < 130 else { return nil }
+        return Double(value)
+    }
+
+    private func maxTemperature(of keys: [UInt32]) -> Double? {
+        var highest: Double?
+        for key in keys {
+            guard let temp = validTemperature(readFloat(rawKey: key)) else { continue }
+            highest = highest.map { max($0, temp) } ?? temp
+        }
+        return highest
+    }
+
+    func temperatureSnapshot() -> TemperatureSnapshot? {
+        discoverTemperatureSensorsIfNeeded()
+        let cpu: Double?
+        if let summaryKey = cpuSummaryKey, let temp = validTemperature(readFloat(rawKey: summaryKey)) {
+            cpu = temp
+        } else {
+            cpu = maxTemperature(of: cpuFallbackKeys)
+        }
+        let gpu = maxTemperature(of: gpuKeys)
+        guard cpu != nil || gpu != nil else { return nil }
+        return TemperatureSnapshot(cpu: cpu, gpu: gpu)
     }
 }

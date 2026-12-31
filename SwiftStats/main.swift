@@ -142,16 +142,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        fanController.stopSynchronously()
+        fanController.stopSynchronously(keepAutoBoost: false)
     }
 
     @objc private func willSleep() {
-        fanController.stopSynchronously()
+        fanController.stopSynchronously(keepAutoBoost: true)
     }
 
     @objc private func update() {
         processSampler.refresh()
-        fanController.refresh(force: isMainMenuOpen)
+        fanController.tick(menuOpen: isMainMenuOpen)
         let stats = sampler.sample()
         if stats != shown { show(stats) }
     }
@@ -170,7 +170,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuWillOpen(_ menu: NSMenu) {
         isMainMenuOpen = true
-        fanController.refresh(force: true)
+        fanController.refreshMenu()
         switch SMAppService.mainApp.status {
         case .enabled: loginItem.state = .on
         case .requiresApproval: loginItem.state = .mixed
@@ -267,11 +267,50 @@ func selfTest() {
         fans: [FanReading(index: 0, actual: 3316, min: 1350, max: 5777, target: 3306, mode: 0)],
         testMode: 0
     )
+    let sampleTemp = TemperatureSnapshot(cpu: 86.2, gpu: 52.0)
+    precondition(sampleTemp.peak == 86.2)
+    precondition(fanTemperatureLine(sampleTemp) == "CPU 86 °C  ·  GPU 52 °C")
     precondition(fanMenuTitle(snapshot: nil, state: .automatic) == "Fan: Unavailable")
-    precondition(fanMenuTitle(snapshot: sampleFans, state: .automatic).contains("Auto"))
-    precondition(fanMenuTitle(snapshot: sampleFans, state: .full).contains("Full Power"))
+    precondition(fanMenuTitle(snapshot: sampleFans, temperature: sampleTemp, mode: .automatic, state: .automatic).contains("86 °C"))
+    precondition(fanMenuTitle(snapshot: sampleFans, temperature: sampleTemp, mode: .autoBoost, state: .automatic).contains("Auto-Boost"))
+    precondition(fanMenuTitle(snapshot: sampleFans, temperature: sampleTemp, mode: .autoBoost, state: .full).contains("Auto-Boost • Full"))
+    precondition(fanMenuTitle(snapshot: sampleFans, temperature: sampleTemp, mode: .fullPower, state: .full).contains("Full Power"))
     precondition(fanMenuTitle(snapshot: sampleFans, state: .starting) == "Fan: Turning on…")
     precondition(fanMenuTitle(snapshot: sampleFans, state: .stopping) == "Fan: Switching to Auto…")
+
+    // Thermal Auto-Boost hysteresis, smoothing, sustain, and minimum hold time.
+    var boost = ThermalBoostController(
+        triggerTempC: 85,
+        releaseTempC: 70,
+        triggerSustainSeconds: 6,
+        releaseSustainSeconds: 3,
+        minimumHoldSeconds: 30,
+        smoothingWindow: 4
+    )
+    // A brief 1-second spike must not trigger boost.
+    precondition(!boost.update(tempC: 60, now: 0))
+    precondition(!boost.update(tempC: 92, now: 1))
+    precondition(!boost.update(tempC: 62, now: 2))
+    // Sustained heat >= 85 C triggers after 6s once smoothed average crosses 85 C.
+    precondition(!boost.update(tempC: 88, now: 10))
+    precondition(!boost.update(tempC: 88, now: 11))
+    precondition(!boost.update(tempC: 88, now: 12))
+    precondition(!boost.update(tempC: 88, now: 13)) // smoothed == 88, hotSince = 13
+    precondition(!boost.update(tempC: 88, now: 18)) // 5s < 6s
+    precondition(boost.update(tempC: 88, now: 19))  // 6s -> boost ON at t=19
+    // Cooling below 70 C before the 30s minimum hold must keep boost ON.
+    for second in 20...30 {
+        precondition(boost.update(tempC: 60, now: Double(second)))
+    }
+    // At 75 C (inside 70..85 hysteresis band) after hold time, boost must stay ON.
+    for second in 48...55 {
+        precondition(boost.update(tempC: 75, now: Double(second)))
+    }
+    // Cooling <= 70 C after 30s hold releases after 3s confirmation.
+    precondition(boost.update(tempC: 65, now: 60)) // avg = 72.5
+    precondition(boost.update(tempC: 65, now: 61)) // avg = 70.0 -> coolSince = 61
+    precondition(boost.update(tempC: 65, now: 63)) // 2s < 3s
+    precondition(!boost.update(tempC: 65, now: 64)) // 3s -> boost OFF
 
     precondition(isNewer("1.10.0", than: "1.9.0") && !isNewer("1.0.0", than: "1.0.0"))
     precondition(releaseVersion(fromTag: "v1.2.0") == "1.2.0" && releaseVersion(fromTag: "1.2.0") == nil && releaseVersion(fromTag: "v1.2; rm") == nil)
@@ -340,12 +379,18 @@ func selfTest() {
         precondition(unprivileged.status == 1 && unprivileged.output.contains("root privileges required"), "auto: \(unprivileged)")
     }
 
-    let fanSnapshot = SMCClient()?.fanSnapshot()
+    let smc = SMCClient()
+    let fanSnapshot = smc?.fanSnapshot()
     if let fanSnapshot {
         precondition(!fanSnapshot.fans.isEmpty)
         for fan in fanSnapshot.fans {
             precondition(fan.max > 0 && fan.actual >= 0 && fan.actual <= fan.max * 1.5, "bad fan: \(fan)")
         }
+    }
+    let tempSnapshot = smc?.temperatureSnapshot()
+    if let tempSnapshot {
+        if let cpu = tempSnapshot.cpu { precondition((10...130).contains(cpu), "bad cpu temp: \(cpu)") }
+        if let gpu = tempSnapshot.gpu { precondition((10...130).contains(gpu), "bad gpu temp: \(gpu)") }
     }
 
     let sampler = Sampler()
@@ -356,7 +401,8 @@ func selfTest() {
         precondition(value.map { (0...100).contains($0) } == true, "bad live value: \(live)")
     }
     let fanLog = fanSnapshot.map { $0.fans.map { "F\($0.index)=\(Int($0.actual.rounded()))/\(Int($0.max.rounded()))" }.joined(separator: ",") } ?? "none"
-    print("self-test ok: \(live) fans: \(fanLog)")
+    let tempLog = fanTemperatureLine(tempSnapshot) ?? "none"
+    print("self-test ok: \(live) fans: \(fanLog) temps: \(tempLog)")
 }
 
 if CommandLine.arguments.contains("--self-test") {

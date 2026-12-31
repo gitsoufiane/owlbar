@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-private let keepaliveIntervalMs: Int32 = 2000
+private let keepaliveIntervalMs: Int32 = 1000
 private let handshakeStepMs: Int32 = 500
 private let handshakeVerifyMs: Int32 = 250
 private let handshakeTimeoutNs: UInt64 = 10_000_000_000
@@ -69,7 +69,7 @@ private func waitForStop(timeoutMs: Int32) -> Bool {
 }
 
 private func applyFullPower(smc: SMCClient, maxSpeeds: [Float], useTestMode: Bool) -> SMCWriteResult {
-    if useTestMode {
+    if useTestMode, smc.readUInt8("Ftst") != 1 {
         let result = smc.writeUInt8("Ftst", 1)
         if result != .ok && result != .missing {
             return result
@@ -164,12 +164,15 @@ private func runFull() -> Int32 {
     }
     let maxSpeeds = snapshot.fans.map(\.max)
     let hasTestKey = snapshot.testMode != nil
-    var usedTestMode = false
+    // Always assert Ftst=1 up front when present (M3/M4+): even if F0Md=1 initially succeeds
+    // while fans are already spinning (F0Md=0), thermalmonitord otherwise stays active and cuts
+    // fans back to 0 RPM once the chip cools down.
+    let useTestMode = hasTestKey
     var attemptedWrite = false
 
     defer {
         if attemptedWrite {
-            _ = restoreAutomatic(smc: smc, fanCount: maxSpeeds.count, hasTestKey: hasTestKey, resetTestKey: usedTestMode)
+            _ = restoreAutomatic(smc: smc, fanCount: maxSpeeds.count, hasTestKey: hasTestKey, resetTestKey: useTestMode)
             emit("STATE auto")
         }
     }
@@ -178,42 +181,11 @@ private func runFull() -> Int32 {
     attemptedWrite = true
 
     var lastError = "thermalmonitord kept automatic mode"
-    let direct = applyFullPower(smc: smc, maxSpeeds: maxSpeeds, useTestMode: false)
-    if direct == .notPrivileged {
-        attemptedWrite = false
-        emit("ERROR Root privileges are required to control the fan")
-        return 1
-    }
-    if direct == .ok {
-        if waitForStop(timeoutMs: handshakeVerifyMs) { return 0 }
-        if isFullPowerApplied(smc: smc, maxSpeeds: maxSpeeds, requireTestMode: false) {
-            emit("STATE full")
-            while !waitForStop(timeoutMs: keepaliveIntervalMs) {
-                if !isFullPowerApplied(smc: smc, maxSpeeds: maxSpeeds, requireTestMode: usedTestMode) {
-                    if hasTestKey && !usedTestMode {
-                        usedTestMode = true
-                    }
-                    _ = applyFullPower(smc: smc, maxSpeeds: maxSpeeds, useTestMode: usedTestMode)
-                }
-            }
-            return 0
-        }
-    } else {
-        lastError = direct.description
-    }
-
-    guard hasTestKey else {
-        emit("ERROR Could not switch fan to full power (\(lastError))")
-        return 1
-    }
-
-    // M3/M4+ thermalmonitord holds protected mode until Ftst=1 is asserted for a few seconds.
-    usedTestMode = true
     let deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + handshakeTimeoutNs
     var verified = false
     while clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < deadline {
         if stopRequested() { return 0 }
-        let result = applyFullPower(smc: smc, maxSpeeds: maxSpeeds, useTestMode: true)
+        let result = applyFullPower(smc: smc, maxSpeeds: maxSpeeds, useTestMode: useTestMode)
         if result == .notPrivileged {
             attemptedWrite = false
             emit("ERROR Root privileges are required to control the fan")
@@ -221,7 +193,7 @@ private func runFull() -> Int32 {
         }
         if result == .ok {
             if waitForStop(timeoutMs: handshakeVerifyMs) { return 0 }
-            if isFullPowerApplied(smc: smc, maxSpeeds: maxSpeeds, requireTestMode: true) {
+            if isFullPowerApplied(smc: smc, maxSpeeds: maxSpeeds, requireTestMode: useTestMode) {
                 verified = true
                 break
             }
@@ -239,8 +211,18 @@ private func runFull() -> Int32 {
 
     emit("STATE full")
     while !waitForStop(timeoutMs: keepaliveIntervalMs) {
-        if !isFullPowerApplied(smc: smc, maxSpeeds: maxSpeeds, requireTestMode: true) {
-            _ = applyFullPower(smc: smc, maxSpeeds: maxSpeeds, useTestMode: true)
+        if !isFullPowerApplied(smc: smc, maxSpeeds: maxSpeeds, requireTestMode: useTestMode) {
+            let recoverDeadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + handshakeTimeoutNs
+            while clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < recoverDeadline {
+                if stopRequested() { return 0 }
+                if applyFullPower(smc: smc, maxSpeeds: maxSpeeds, useTestMode: useTestMode) == .ok {
+                    if waitForStop(timeoutMs: handshakeVerifyMs) { return 0 }
+                    if isFullPowerApplied(smc: smc, maxSpeeds: maxSpeeds, requireTestMode: useTestMode) {
+                        break
+                    }
+                }
+                if waitForStop(timeoutMs: handshakeStepMs) { return 0 }
+            }
         }
     }
     return 0

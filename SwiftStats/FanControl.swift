@@ -3,11 +3,105 @@ import AppKit
 let fanHelperInstalledPath = "/Library/PrivilegedHelperTools/local.soufiane.owlbar.fan"
 let fanHelperSudoersPath = "/etc/sudoers.d/owlbar-fan"
 
+let autoBoostTriggerTempC: Double = 85
+let autoBoostReleaseTempC: Double = 70
+let autoBoostTriggerSustainSeconds: TimeInterval = 6
+let autoBoostReleaseSustainSeconds: TimeInterval = 3
+let autoBoostMinimumHoldSeconds: TimeInterval = 30
+
+enum FanMode: Equatable {
+    case automatic
+    case autoBoost
+    case fullPower
+}
+
 enum FanControlState: Equatable {
     case automatic
     case starting
     case full
     case stopping
+}
+
+/// Smooths temperature spikes and applies hysteresis + minimum hold time to prevent fan hunting.
+struct ThermalBoostController {
+    let triggerTempC: Double
+    let releaseTempC: Double
+    let triggerSustainSeconds: TimeInterval
+    let releaseSustainSeconds: TimeInterval
+    let minimumHoldSeconds: TimeInterval
+    let smoothingWindow: Int
+
+    private var samples: [Double] = []
+    private var hotSince: TimeInterval?
+    private var coolSince: TimeInterval?
+    private var boostStartedAt: TimeInterval?
+    private(set) var isBoosting = false
+
+    init(
+        triggerTempC: Double = autoBoostTriggerTempC,
+        releaseTempC: Double = autoBoostReleaseTempC,
+        triggerSustainSeconds: TimeInterval = autoBoostTriggerSustainSeconds,
+        releaseSustainSeconds: TimeInterval = autoBoostReleaseSustainSeconds,
+        minimumHoldSeconds: TimeInterval = autoBoostMinimumHoldSeconds,
+        smoothingWindow: Int = 4
+    ) {
+        self.triggerTempC = triggerTempC
+        self.releaseTempC = releaseTempC
+        self.triggerSustainSeconds = triggerSustainSeconds
+        self.releaseSustainSeconds = releaseSustainSeconds
+        self.minimumHoldSeconds = minimumHoldSeconds
+        self.smoothingWindow = max(1, smoothingWindow)
+    }
+
+    mutating func reset() {
+        samples.removeAll(keepingCapacity: true)
+        hotSince = nil
+        coolSince = nil
+        boostStartedAt = nil
+        isBoosting = false
+    }
+
+    mutating func adoptActiveBoost(now: TimeInterval) {
+        hotSince = nil
+        coolSince = nil
+        boostStartedAt = now
+        isBoosting = true
+    }
+
+    mutating func update(tempC: Double, now: TimeInterval) -> Bool {
+        samples.append(tempC)
+        if samples.count > smoothingWindow {
+            samples.removeFirst(samples.count - smoothingWindow)
+        }
+        let smoothed = samples.reduce(0, +) / Double(samples.count)
+
+        if !isBoosting {
+            if smoothed >= triggerTempC {
+                if hotSince == nil { hotSince = now }
+                if let since = hotSince, now - since >= triggerSustainSeconds {
+                    isBoosting = true
+                    boostStartedAt = now
+                    hotSince = nil
+                    coolSince = nil
+                }
+            } else {
+                hotSince = nil
+            }
+        } else {
+            let heldLongEnough = boostStartedAt.map { now - $0 >= minimumHoldSeconds } ?? true
+            if heldLongEnough && smoothed <= releaseTempC {
+                if coolSince == nil { coolSince = now }
+                if let since = coolSince, now - since >= releaseSustainSeconds {
+                    isBoosting = false
+                    boostStartedAt = nil
+                    coolSince = nil
+                }
+            } else {
+                coolSince = nil
+            }
+        }
+        return isBoosting
+    }
 }
 
 func isValidUsername(_ username: String) -> Bool {
@@ -63,14 +157,35 @@ func fanHelperNeedsInstall(installedVersion: String?, bundledVersion: String, su
     !sudoAllowed || installedVersion != bundledVersion
 }
 
-func fanMenuTitle(snapshot: FanSnapshot?, state: FanControlState) -> String {
+func fanTemperatureLine(_ temperature: TemperatureSnapshot?) -> String? {
+    guard let temperature else { return nil }
+    var parts: [String] = []
+    if let cpu = temperature.cpu { parts.append("CPU \(formatTemp(cpu))") }
+    if let gpu = temperature.gpu { parts.append("GPU \(formatTemp(gpu))") }
+    return parts.isEmpty ? nil : parts.joined(separator: "  ·  ")
+}
+
+func fanMenuTitle(
+    snapshot: FanSnapshot?,
+    temperature: TemperatureSnapshot? = nil,
+    mode: FanMode = .automatic,
+    state: FanControlState
+) -> String {
     guard let snapshot else { return "Fan: Unavailable" }
-    let speed = snapshot.averageRPM.map { " (\(formatRPM($0)))" } ?? ""
+    var metrics: [String] = []
+    if let peak = temperature?.peak { metrics.append(formatTemp(peak)) }
+    if let avg = snapshot.averageRPM { metrics.append(formatRPM(avg)) }
+    let detail = metrics.isEmpty ? "" : " (\(metrics.joined(separator: " · ")))"
+
     switch state {
-    case .automatic: return "Fan: Auto\(speed)"
-    case .starting: return "Fan: Turning on…"
-    case .full: return "Fan: Full Power\(speed)"
-    case .stopping: return "Fan: Switching to Auto…"
+    case .starting:
+        return "Fan: Turning on…"
+    case .stopping:
+        return "Fan: Switching to Auto…"
+    case .full:
+        return mode == .autoBoost ? "Fan: Auto-Boost • Full\(detail)" : "Fan: Full Power\(detail)"
+    case .automatic:
+        return mode == .autoBoost ? "Fan: Auto-Boost\(detail)" : "Fan: Auto\(detail)"
     }
 }
 
@@ -122,7 +237,11 @@ private func commandOutput(_ path: String, _ arguments: [String]) -> (status: In
     return (process.terminationStatus, output)
 }
 
-/// Manages read-only SMC fan monitoring and the locked-down root helper for Full Power vs Automatic.
+private func uptimeSeconds() -> TimeInterval {
+    TimeInterval(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) / 1_000_000_000
+}
+
+/// Manages read-only SMC fan/temperature monitoring, Auto-Boost, and the root helper for Full Power.
 @MainActor
 final class FanController: NSObject, NSMenuDelegate {
     let item = NSMenuItem(title: "Fan", action: nil, keyEquivalent: "")
@@ -132,8 +251,11 @@ final class FanController: NSObject, NSMenuDelegate {
     private let bundledVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
     private let bundledHelperPath = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/OwlbarFan").path
 
+    private(set) var mode: FanMode = .automatic
     private(set) var state: FanControlState = .automatic
+    private var thermalBoost = ThermalBoostController()
     private var snapshot: FanSnapshot?
+    private var temperature: TemperatureSnapshot?
     private var helperProcess: Process?
     private var helperInput: FileHandle?
     private var stdoutRemainder = ""
@@ -153,13 +275,38 @@ final class FanController: NSObject, NSMenuDelegate {
         submenu.delegate = self
         submenu.autoenablesItems = false
         item.submenu = submenu
-        refresh(force: true)
+        refreshMenu()
     }
 
-    func refresh(force: Bool = false) {
-        guard force || isSubmenuOpen || state != .automatic else { return }
+    /// Called once per second from the main timer to poll sensors and drive Auto-Boost.
+    func tick(menuOpen: Bool) {
+        let shouldPoll = menuOpen || isSubmenuOpen || state != .automatic || mode == .autoBoost
+        guard shouldPoll else { return }
         snapshot = smc?.fanSnapshot()
-        item.title = fanMenuTitle(snapshot: snapshot, state: state)
+        temperature = smc?.temperatureSnapshot()
+
+        if mode == .autoBoost, let peak = temperature?.peak {
+            let wantBoost = thermalBoost.update(tempC: peak, now: uptimeSeconds())
+            if wantBoost && helperProcess == nil && state == .automatic && !isBusyAuthorizing {
+                startFullPowerHelper()
+                return
+            } else if !wantBoost && helperProcess != nil && state != .stopping {
+                stopHelper()
+                return
+            }
+        }
+        updateMenuUI()
+    }
+
+    /// Refreshes displayed readings without advancing the Auto-Boost smoothing window.
+    func refreshMenu() {
+        snapshot = smc?.fanSnapshot()
+        temperature = smc?.temperatureSnapshot()
+        updateMenuUI()
+    }
+
+    private func updateMenuUI() {
+        item.title = fanMenuTitle(snapshot: snapshot, temperature: temperature, mode: mode, state: state)
         item.isEnabled = snapshot != nil
         if isSubmenuOpen, let submenu = item.submenu {
             rebuildSubmenu(submenu)
@@ -167,13 +314,13 @@ final class FanController: NSObject, NSMenuDelegate {
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        refresh(force: true)
+        refreshMenu()
         rebuildSubmenu(menu)
     }
 
     func menuWillOpen(_ menu: NSMenu) {
         isSubmenuOpen = true
-        refresh(force: true)
+        refreshMenu()
         rebuildSubmenu(menu)
     }
 
@@ -188,6 +335,16 @@ final class FanController: NSObject, NSMenuDelegate {
             unavailable.isEnabled = false
             menu.addItem(unavailable)
             return
+        }
+
+        if let tempLine = fanTemperatureLine(temperature) {
+            let tempItem = NSMenuItem(title: tempLine, action: nil, keyEquivalent: "")
+            tempItem.isEnabled = false
+            tempItem.attributedTitle = NSAttributedString(
+                string: tempLine,
+                attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .medium)]
+            )
+            menu.addItem(tempItem)
         }
 
         for fan in snapshot.fans {
@@ -205,19 +362,30 @@ final class FanController: NSObject, NSMenuDelegate {
 
         let autoItem = NSMenuItem(title: "Automatic", action: #selector(chooseAutomatic), keyEquivalent: "")
         autoItem.target = self
-        autoItem.state = state == .automatic ? .on : .off
+        autoItem.state = mode == .automatic ? .on : .off
         autoItem.isEnabled = !isBusyAuthorizing && state != .stopping
         menu.addItem(autoItem)
 
-        let fullTitle: String
-        switch state {
-        case .starting: fullTitle = "Full Power (starting…)"
-        default: fullTitle = "Full Power"
+        let autoBoostTitle: String
+        if mode == .autoBoost && state == .full {
+            autoBoostTitle = "Auto-Boost (≥ \(Int(autoBoostTriggerTempC)) °C · active)"
+        } else if mode == .autoBoost && state == .starting {
+            autoBoostTitle = "Auto-Boost (starting…)"
+        } else {
+            autoBoostTitle = "Auto-Boost (≥ \(Int(autoBoostTriggerTempC)) °C)"
         }
+        let autoBoostItem = NSMenuItem(title: autoBoostTitle, action: #selector(chooseAutoBoost), keyEquivalent: "")
+        autoBoostItem.target = self
+        autoBoostItem.state = mode == .autoBoost ? .on : .off
+        autoBoostItem.isEnabled = !isBusyAuthorizing && temperature?.peak != nil && state != .stopping
+        autoBoostItem.toolTip = "Switches to Full Power at \(Int(autoBoostTriggerTempC)) °C (sustained \(Int(autoBoostTriggerSustainSeconds))s) and returns to Automatic at \(Int(autoBoostReleaseTempC)) °C."
+        menu.addItem(autoBoostItem)
+
+        let fullTitle = (mode == .fullPower && state == .starting) ? "Full Power (starting…)" : "Full Power"
         let fullItem = NSMenuItem(title: fullTitle, action: #selector(chooseFullPower), keyEquivalent: "")
         fullItem.target = self
-        fullItem.state = (state == .full || state == .starting) ? .on : .off
-        fullItem.isEnabled = !isBusyAuthorizing && state != .starting && state != .stopping
+        fullItem.state = mode == .fullPower ? .on : .off
+        fullItem.isEnabled = !isBusyAuthorizing && state != .stopping && !(mode == .fullPower && state == .starting)
         menu.addItem(fullItem)
 
         if FileManager.default.isExecutableFile(atPath: fanHelperInstalledPath) {
@@ -230,19 +398,50 @@ final class FanController: NSObject, NSMenuDelegate {
     }
 
     @objc private func chooseAutomatic() {
-        setAutomatic()
+        mode = .automatic
+        thermalBoost.reset()
+        stopHelper()
+    }
+
+    @objc private func chooseAutoBoost() {
+        guard !isBusyAuthorizing, mode != .autoBoost else { return }
+        guard smc?.fanSnapshot() != nil, smc?.temperatureSnapshot()?.peak != nil else { return }
+        ensureHelperReady { [weak self] in
+            guard let self else { return }
+            self.mode = .autoBoost
+            if self.helperProcess != nil && (self.state == .full || self.state == .starting) {
+                self.thermalBoost.adoptActiveBoost(now: uptimeSeconds())
+            } else {
+                self.thermalBoost.reset()
+            }
+            self.onStateChange?()
+            self.refreshMenu()
+        }
     }
 
     @objc private func chooseFullPower() {
-        guard !isBusyAuthorizing, state == .automatic else { return }
+        guard !isBusyAuthorizing, mode != .fullPower else { return }
         guard smc?.fanSnapshot() != nil else { return }
+        ensureHelperReady { [weak self] in
+            guard let self else { return }
+            self.mode = .fullPower
+            self.thermalBoost.reset()
+            if self.helperProcess == nil {
+                self.startFullPowerHelper()
+            } else {
+                self.onStateChange?()
+                self.refreshMenu()
+            }
+        }
+    }
+
+    private func ensureHelperReady(onReady: @escaping @MainActor () -> Void) {
         guard FileManager.default.isExecutableFile(atPath: bundledHelperPath) else {
             tell("Fan helper is missing from Owlbar.app.", "Rebuild or reinstall Owlbar and try again.")
             return
         }
-
         isBusyAuthorizing = true
-        refresh(force: true)
+        refreshMenu()
         Task {
             let installedVersion = await Task.detached { installedFanHelperVersion() }.value
             let sudoAllowed = await Task.detached { isFanHelperSudoAllowed() }.value
@@ -250,12 +449,12 @@ final class FanController: NSObject, NSMenuDelegate {
                 let updating = installedVersion != nil
                 guard confirmInstall(updating: updating) else {
                     isBusyAuthorizing = false
-                    refresh(force: true)
+                    refreshMenu()
                     return
                 }
                 guard let script = fanHelperInstallScript(sourcePath: bundledHelperPath, username: NSUserName()) else {
                     isBusyAuthorizing = false
-                    refresh(force: true)
+                    refreshMenu()
                     tell("Could not prepare fan helper setup.", "Invalid username for sudoers configuration.")
                     return
                 }
@@ -265,17 +464,17 @@ final class FanController: NSObject, NSMenuDelegate {
                     break
                 case .cancelled:
                     isBusyAuthorizing = false
-                    refresh(force: true)
+                    refreshMenu()
                     return
                 case let .failed(message):
                     isBusyAuthorizing = false
-                    refresh(force: true)
+                    refreshMenu()
                     tell("Could not install fan helper.", message)
                     return
                 }
             }
             isBusyAuthorizing = false
-            startFullPowerHelper()
+            onReady()
         }
     }
 
@@ -289,16 +488,18 @@ final class FanController: NSObject, NSMenuDelegate {
         NSApp.activate()
         guard alert.runModal() == .alertFirstButtonReturn else { return }
 
+        mode = .automatic
+        thermalBoost.reset()
         if state != .automatic || helperProcess != nil {
-            stopSynchronously()
+            stopSynchronously(keepAutoBoost: false)
         }
         isBusyAuthorizing = true
-        refresh(force: true)
+        refreshMenu()
         let script = fanHelperUninstallScript()
         Task {
             let result = await Task.detached { runAdminScript(script) }.value
             isBusyAuthorizing = false
-            refresh(force: true)
+            refreshMenu()
             if case let .failed(message) = result {
                 tell("Could not uninstall fan helper.", message)
             }
@@ -333,7 +534,7 @@ final class FanController: NSObject, NSMenuDelegate {
         stderrText = ""
         state = .starting
         onStateChange?()
-        refresh(force: true)
+        refreshMenu()
 
         outputPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
@@ -377,9 +578,11 @@ final class FanController: NSObject, NSMenuDelegate {
         } catch {
             outputPipe.fileHandleForReading.readabilityHandler = nil
             errorPipe.fileHandleForReading.readabilityHandler = nil
+            mode = .automatic
+            thermalBoost.reset()
             state = .automatic
             onStateChange?()
-            refresh(force: true)
+            refreshMenu()
             tell("Could not start fan helper.", error.localizedDescription)
         }
     }
@@ -400,7 +603,7 @@ final class FanController: NSObject, NSMenuDelegate {
             }
         }
         onStateChange?()
-        refresh(force: true)
+        refreshMenu()
     }
 
     private func handleHelperExit(status: Int32, remainingOut: String, remainingErr: String) {
@@ -417,37 +620,50 @@ final class FanController: NSObject, NSMenuDelegate {
         helperProcess = nil
         stopRequested = false
         state = .automatic
-        onStateChange?()
-        refresh(force: true)
 
         if !wasStopping && status != 0 {
+            mode = .automatic
+            thermalBoost.reset()
+            onStateChange?()
+            refreshMenu()
             let detail = errorMessage.isEmpty ? "Helper exited with status \(status)." : errorMessage
             tell("Could not turn fan to Full Power.", detail)
+            return
         }
+
+        if mode == .fullPower {
+            mode = .automatic
+        }
+        onStateChange?()
+        refreshMenu()
     }
 
-    func setAutomatic() {
+    private func stopHelper() {
         guard let input = helperInput else {
             if helperProcess == nil {
                 state = .automatic
                 onStateChange?()
-                refresh(force: true)
+                refreshMenu()
             }
             return
         }
         stopRequested = true
         state = .stopping
         onStateChange?()
-        refresh(force: true)
+        refreshMenu()
         try? input.write(contentsOf: Data("auto\n".utf8))
         try? input.close()
         helperInput = nil
     }
 
     /// Used on app quit and system sleep so the helper restores Automatic before the process ends.
-    func stopSynchronously() {
+    func stopSynchronously(keepAutoBoost: Bool = false) {
+        if !keepAutoBoost || mode != .autoBoost {
+            mode = .automatic
+        }
+        thermalBoost.reset()
         let process = helperProcess
-        setAutomatic()
+        stopHelper()
         guard let process else { return }
         let deadline = Date().addingTimeInterval(3)
         while process.isRunning && Date() < deadline {
