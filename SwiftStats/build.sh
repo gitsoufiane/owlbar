@@ -6,10 +6,11 @@ app=Owlbar.app
 version="${OWLBAR_VERSION:-$(cat ../VERSION)}"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-version_file="$(mktemp /tmp/owlbar-helper-version.XXXXXX.swift)"
-trap 'rm -f "$version_file"' EXIT
+tmpdir="$(mktemp -d)"
+trap 'rm -rf "$tmpdir"' EXIT
+version_file="$tmpdir/HelperVersion.swift"
 printf 'let owlbarHelperVersion = "%s"\n' "$version" > "$version_file"
-iconset="$(mktemp -d)/AppIcon.iconset"
+iconset="$tmpdir/AppIcon.iconset"
 swift icon/make_icon.swift "$iconset"
 iconutil -c icns "$iconset" -o "$app/Contents/Resources/AppIcon.icns"
 cat > "$app/Contents/Info.plist" <<EOF
