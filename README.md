@@ -14,7 +14,7 @@ A tiny macOS menu bar status owl: CPU, RAM, disk and GPU at a glance, and it kee
 
 - **Keep Mac Awake:** stops the display and the Mac from sleeping when idle. An owl shows in the menu bar while it is on. It is off again after the app restarts.
 - **Fan:** shows live CPU/GPU temperature and fan RPM, with three modes: **Automatic**, **Auto-Boost (≥ 85 °C)** (turns on Full Power after 6 s at ≥ 85 °C and returns to Automatic once cooled to ≤ 70 °C after at least 30 s), and **Full Power**. A cyan fan icon shows in the menu bar while Full Power is active. Full Power reverts to Automatic when the Mac sleeps or Owlbar quits.
-- **Top CPU** and **Top Memory:** the five processes of your user that use the most. Click one to quit or force quit it. Apps show their icon. CPU is percent of one core, so it can be above 100%, and the lists refresh about every 2 seconds.
+- **Top CPU**, **Top Memory**, and **Top GPU:** the five processes of your user that use the most. Click one to quit or force quit it. Apps show their icon. CPU is percent of one core, so it can be above 100%, and the lists refresh about every 2 seconds.
 - **Start at Login**.
 
 Click the values in the menu bar to open the menu.
@@ -56,7 +56,7 @@ The build script also runs a self-test. The test needs live CPU, RAM, disk and G
 
 - Fan control requires root access on macOS. The first time you choose **Full Power** or **Auto-Boost**, Owlbar asks for your admin password once to install a small helper at `/Library/PrivilegedHelperTools/local.soufiane.owlbar.fan` with a `/etc/sudoers.d/owlbar-fan` rule restricted to `full` and `auto`. You can remove both from **Fan → Uninstall Fan Helper…**.
 - On M3/M4 Macs, the helper asserts the SMC `Ftst` unlock key immediately for Full Power so macOS does not cut the fans back to 0 RPM as the chip cools, and restores Automatic when Owlbar exits, crashes, or the Mac sleeps.
-- GPU use comes from an undocumented macOS value. A macOS update can change it, and Owlbar then shows `--%`.
+- GPU use and Top GPU come from undocumented macOS IOKit values. A macOS update can change them, in which case Owlbar shows `--%` or an empty Top GPU list.
 - RAM is app memory, wired and compressed, like "Memory Used" in Activity Monitor.
 - Disk is the used space on your data volume.
 - The app is signed only for local use, so build it yourself.

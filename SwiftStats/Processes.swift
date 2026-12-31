@@ -1,4 +1,5 @@
 import AppKit
+import IOKit
 
 struct ProcessUse {
     let pid: pid_t
@@ -6,10 +7,69 @@ struct ProcessUse {
     let command: String
     /// Percent of one core, so it can be above 100.
     let cpu: Double
+    /// Percent of GPU time over the sampling interval.
+    let gpu: Double
     /// Physical footprint, like Activity Monitor's "Memory".
     let memory: UInt64
     /// Start time in microseconds since 1970.
     let started: UInt64
+}
+
+func parseClientPID(_ creator: String) -> pid_t? {
+    guard creator.hasPrefix("pid ") else { return nil }
+    let rest = creator.dropFirst(4)
+    let token = rest.firstIndex(of: ",").map { rest[..<$0] } ?? rest
+    guard let pid = pid_t(token.trimmingCharacters(in: .whitespaces)), pid > 0 else { return nil }
+    return pid
+}
+
+func accumulatedGPUTime(from appUsage: [[String: Any]]) -> UInt64 {
+    var total: UInt64 = 0
+    for entry in appUsage {
+        if let ns = entry["accumulatedGPUTime"] as? UInt64 {
+            total &+= ns
+        } else if let ns = entry["accumulatedGPUTime"] as? Int64, ns > 0 {
+            total &+= UInt64(ns)
+        } else if let number = entry["accumulatedGPUTime"] as? NSNumber, number.int64Value > 0 {
+            total &+= number.uint64Value
+        }
+    }
+    return total
+}
+
+func gpuPercent(deltaNs: UInt64, elapsedNs: UInt64) -> Double {
+    guard elapsedNs > 0 else { return 0 }
+    return Double(deltaNs) / Double(elapsedNs) * 100
+}
+
+/// Reads undocumented IOKit per-client GPU time (nanoseconds) without root.
+func sampleGPUTimeByPID() -> [pid_t: UInt64] {
+    var totals: [pid_t: UInt64] = [:]
+    var iterator: io_iterator_t = 0
+    guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAccelerator"), &iterator) == KERN_SUCCESS else {
+        return totals
+    }
+    defer { IOObjectRelease(iterator) }
+    while case let accelerator = IOIteratorNext(iterator), accelerator != 0 {
+        defer { IOObjectRelease(accelerator) }
+        var children: io_iterator_t = 0
+        guard IORegistryEntryGetChildIterator(accelerator, kIOServicePlane, &children) == KERN_SUCCESS else { continue }
+        defer { IOObjectRelease(children) }
+        while case let child = IOIteratorNext(children), child != 0 {
+            defer { IOObjectRelease(child) }
+            guard let creator = IORegistryEntryCreateCFProperty(child, "IOUserClientCreator" as CFString, kCFAllocatorDefault, 0)?
+                    .takeRetainedValue() as? String,
+                  let pid = parseClientPID(creator),
+                  let usage = IORegistryEntryCreateCFProperty(child, "AppUsage" as CFString, kCFAllocatorDefault, 0)?
+                    .takeRetainedValue() as? [[String: Any]]
+            else { continue }
+            let sum = accumulatedGPUTime(from: usage)
+            if sum > 0 {
+                totals[pid, default: 0] &+= sum
+            }
+        }
+    }
+    return totals
 }
 
 private func cString<T>(_ field: T) -> String {
@@ -33,11 +93,13 @@ private func startedMicros(_ info: proc_bsdinfo) -> UInt64 {
 final class ProcessSampler {
     private struct Ticks {
         let cpu: UInt64
+        let gpu: UInt64
         let started: UInt64
     }
 
     private var previous: [pid_t: Ticks] = [:]
     private var previousTime: UInt64 = 0
+    private var previousUptimeNs: UInt64 = 0
     private var lastScan: UInt64 = 0
     private(set) var processes: [ProcessUse] = []
 
@@ -48,6 +110,7 @@ final class ProcessSampler {
         lastScan = uptime
         // proc_pid_rusage CPU times use the same ticks as mach_absolute_time.
         let now = mach_absolute_time()
+        let gpuByPID = sampleGPUTimeByPID()
         let own = getpid()
         let count = Int(proc_listallpids(nil, 0))
         guard count > 0 else {
@@ -71,6 +134,7 @@ final class ProcessSampler {
         }
 
         let elapsed = previousTime > 0 && now > previousTime ? now - previousTime : 0
+        let elapsedNs = previousUptimeNs > 0 && uptime > previousUptimeNs ? uptime - previousUptimeNs : 0
         var next: [pid_t: Ticks] = [:]
         var found: [ProcessUse] = []
         found.reserveCapacity(count)
@@ -86,19 +150,24 @@ final class ProcessSampler {
             guard result == 0 else { continue }
             let started = startedMicros(bsd)
             let ticks = usage.ri_user_time + usage.ri_system_time
+            let gpuNs = gpuByPID[pid] ?? 0
             let cpu: Double
-            if elapsed > 0, let old = previous[pid], old.started == started, ticks >= old.cpu {
-                cpu = Double(ticks - old.cpu) / Double(elapsed) * 100
+            let gpu: Double
+            if elapsed > 0, let old = previous[pid], old.started == started {
+                cpu = ticks >= old.cpu ? Double(ticks - old.cpu) / Double(elapsed) * 100 : 0
+                gpu = gpuNs >= old.gpu ? gpuPercent(deltaNs: gpuNs - old.gpu, elapsedNs: elapsedNs) : 0
             } else {
-                // A new process: average over its life until the next scan.
+                // A new process: average CPU over its life; wait for a delta before reporting GPU %.
                 let life = now > usage.ri_proc_start_abstime ? now - usage.ri_proc_start_abstime : 0
                 cpu = life > 0 ? Double(ticks) / Double(life) * 100 : 0
+                gpu = 0
             }
-            next[pid] = Ticks(cpu: ticks, started: started)
-            found.append(ProcessUse(pid: pid, command: command, cpu: cpu, memory: usage.ri_phys_footprint, started: started))
+            next[pid] = Ticks(cpu: ticks, gpu: gpuNs, started: started)
+            found.append(ProcessUse(pid: pid, command: command, cpu: cpu, gpu: gpu, memory: usage.ri_phys_footprint, started: started))
         }
         previous = next
         previousTime = now
+        previousUptimeNs = uptime
         processes = found
     }
 }
@@ -147,13 +216,24 @@ func stop(_ process: ProcessUse, force: Bool) -> Bool {
 final class TopMenu: NSObject, NSMenuDelegate {
     let item: NSMenuItem
     private let sampler: ProcessSampler
+    private let filter: (ProcessUse) -> Bool
     private let order: (ProcessUse, ProcessUse) -> Bool
     private let value: (ProcessUse) -> String
+    private let emptyTitle: String
 
-    init(title: String, sampler: ProcessSampler, order: @escaping (ProcessUse, ProcessUse) -> Bool, value: @escaping (ProcessUse) -> String) {
+    init(
+        title: String,
+        sampler: ProcessSampler,
+        filter: @escaping (ProcessUse) -> Bool = { _ in true },
+        order: @escaping (ProcessUse, ProcessUse) -> Bool,
+        emptyTitle: String = "No processes",
+        value: @escaping (ProcessUse) -> String
+    ) {
         item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
         self.sampler = sampler
+        self.filter = filter
         self.order = order
+        self.emptyTitle = emptyTitle
         self.value = value
         super.init()
         item.submenu = NSMenu(title: title)
@@ -163,9 +243,11 @@ final class TopMenu: NSObject, NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         sampler.refresh()
-        let top = sampler.processes.sorted(by: order).prefix(5)
+        let top = sampler.processes.filter(filter).sorted(by: order).prefix(5)
         guard !top.isEmpty else {
-            menu.addItem(withTitle: "No processes", action: nil, keyEquivalent: "")
+            let empty = NSMenuItem(title: emptyTitle, action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            menu.addItem(empty)
             return
         }
         for process in top {

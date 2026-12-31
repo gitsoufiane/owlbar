@@ -102,6 +102,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private lazy var topMemory = TopMenu(title: "Top Memory", sampler: processSampler, order: { $0.memory > $1.memory }) {
         ByteCountFormatter.string(fromByteCount: Int64($0.memory), countStyle: .memory)
     }
+    private lazy var topGPU = TopMenu(
+        title: "Top GPU",
+        sampler: processSampler,
+        filter: { $0.gpu >= 0.05 },
+        order: { $0.gpu > $1.gpu },
+        emptyTitle: "No active GPU processes"
+    ) {
+        "\($0.gpu.formatted(.number.precision(.fractionLength(1))))%"
+    }
     private var item: NSStatusItem!
     private var shown: Stats?
     private var isMainMenuOpen = false
@@ -114,6 +123,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.delegate = self
         menu.addItem(topCPU.item)
         menu.addItem(topMemory.item)
+        menu.addItem(topGPU.item)
         menu.addItem(.separator())
         fanController.onStateChange = { [weak self] in
             guard let self, let shown = self.shown else { return }
@@ -315,10 +325,19 @@ func selfTest() {
     precondition(isNewer("1.10.0", than: "1.9.0") && !isNewer("1.0.0", than: "1.0.0"))
     precondition(releaseVersion(fromTag: "v1.2.0") == "1.2.0" && releaseVersion(fromTag: "1.2.0") == nil && releaseVersion(fromTag: "v1.2; rm") == nil)
 
+    precondition(parseClientPID("pid 1327, Herdr") == 1327)
+    precondition(parseClientPID("pid 42") == 42)
+    precondition(parseClientPID("nope") == nil && parseClientPID("pid -1, x") == nil)
+    precondition(accumulatedGPUTime(from: [["accumulatedGPUTime": UInt64(100)], ["accumulatedGPUTime": Int64(250)]]) == 350)
+    precondition(gpuPercent(deltaNs: 500_000_000, elapsedNs: 1_000_000_000) == 50)
+    precondition(gpuPercent(deltaNs: 100, elapsedNs: 0) == 0)
+    let gpuClients = sampleGPUTimeByPID()
+    precondition(gpuClients.keys.allSatisfy { $0 > 0 })
+
     let processSampler = ProcessSampler()
     processSampler.refresh()
     precondition(!processSampler.processes.contains { $0.pid == getpid() })
-    precondition(processSampler.processes.allSatisfy { $0.pid > 0 && $0.started > 0 })
+    precondition(processSampler.processes.allSatisfy { $0.pid > 0 && $0.started > 0 && $0.gpu >= 0 })
     func spawn(_ path: String, _ arguments: [String]) -> Process {
         let child = Process()
         child.executableURL = URL(fileURLWithPath: path)
@@ -338,7 +357,7 @@ func selfTest() {
     guard let sleeping else { preconditionFailure("sleep is not in the process list") }
     let sleepGone = !stillRunning(sleeping)
     let sleepInfo = sleeping.command == "sleep" && sleeping.memory > 0 && displayName(for: sleeping) == "sleep"
-    let fake = ProcessUse(pid: sleeping.pid, command: "sleep", cpu: 0, memory: 0, started: sleeping.started &+ 1)
+    let fake = ProcessUse(pid: sleeping.pid, command: "sleep", cpu: 0, gpu: 0, memory: 0, started: sleeping.started &+ 1)
     let fakeGone = !stillRunning(fake)
     precondition(sleepInfo)
     precondition(sleepStopped && sleepGone && fakeGone)
@@ -402,7 +421,7 @@ func selfTest() {
     }
     let fanLog = fanSnapshot.map { $0.fans.map { "F\($0.index)=\(Int($0.actual.rounded()))/\(Int($0.max.rounded()))" }.joined(separator: ",") } ?? "none"
     let tempLog = fanTemperatureLine(tempSnapshot) ?? "none"
-    print("self-test ok: \(live) fans: \(fanLog) temps: \(tempLog)")
+    print("self-test ok: \(live) fans: \(fanLog) temps: \(tempLog) gpuClients: \(gpuClients.count)")
 }
 
 if CommandLine.arguments.contains("--self-test") {
