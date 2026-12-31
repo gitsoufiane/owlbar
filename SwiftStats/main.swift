@@ -72,29 +72,78 @@ func image(for stats: Stats, awake: Bool, fanFull: Bool = false) -> NSImage {
     return image
 }
 
-/// Stops idle sleep of the display and the Mac while on. macOS releases it when the app quits.
+/// Stops idle sleep of the display and the Mac while on, optionally until a deadline.
+/// macOS releases it automatically when the app quits.
 struct KeepAwake {
     private var activity: NSObjectProtocol?
+    private(set) var expiresAt: Date?
     var isOn: Bool { activity != nil }
 
-    mutating func toggle() {
-        if let activity {
-            ProcessInfo.processInfo.endActivity(activity)
-            self.activity = nil
-        } else {
+    mutating func turnOn(for durationSeconds: TimeInterval? = nil, now: Date = Date()) {
+        if activity == nil {
             activity = ProcessInfo.processInfo.beginActivity(
                 options: [.idleDisplaySleepDisabled, .idleSystemSleepDisabled], reason: "Keep Mac Awake is on")
         }
+        expiresAt = durationSeconds.map { now.addingTimeInterval($0) }
+    }
+
+    mutating func turnOff() {
+        if let activity {
+            ProcessInfo.processInfo.endActivity(activity)
+            self.activity = nil
+        }
+        expiresAt = nil
+    }
+
+    mutating func toggle() {
+        if isOn { turnOff() } else { turnOn(for: nil) }
+    }
+
+    @discardableResult
+    mutating func expireIfNeeded(now: Date = Date()) -> Bool {
+        guard let expiresAt, now >= expiresAt else { return false }
+        turnOff()
+        return true
+    }
+
+    func remainingText(now: Date = Date()) -> String? {
+        guard isOn, let expiresAt else { return nil }
+        let seconds = expiresAt.timeIntervalSince(now)
+        if seconds <= 0 { return "<1m left" }
+        if seconds < 60 { return "<1m left" }
+        return "\(formatDuration(minutes: Int(ceil(seconds / 60)))) left"
     }
 }
+
+func awakeMenuTitle(awake: KeepAwake, now: Date = Date()) -> String {
+    guard awake.isOn else { return "Keep Mac Awake" }
+    if let remaining = awake.remainingText(now: now) {
+        return "Keep Mac Awake (\(remaining))"
+    }
+    return "Keep Mac Awake (On)"
+}
+
+private let awakeChoices: [(title: String, tag: Int, seconds: TimeInterval?)] = [
+    ("Off", 0, nil),
+    ("30 Minutes", 1800, 1800),
+    ("1 Hour", 3600, 3600),
+    ("2 Hours", 7200, 7200),
+    ("Indefinitely", -1, nil),
+]
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var keepAwake = KeepAwake()
-    private let awakeItem = NSMenuItem(title: "Keep Mac Awake", action: #selector(toggleAwake), keyEquivalent: "")
+    private var activeAwakeTag = 0
+    private let awakeItem = NSMenuItem(title: "Keep Mac Awake", action: nil, keyEquivalent: "")
+    private let awakeMenu = NSMenu(title: "Keep Mac Awake")
+    private let sharedSMC = SMCClient()
     private let sampler = Sampler()
     private let updater = Updater()
-    private let fanController = FanController()
+    private lazy var fanController = FanController(smc: sharedSMC)
+    private lazy var powerMenu = PowerMenu(smc: sharedSMC)
+    private let storageMenu = StorageMenu()
+    private let networkMenu = NetworkMenu()
     private let processSampler = ProcessSampler()
     private lazy var topCPU = TopMenu(title: "Top CPU", sampler: processSampler, order: { $0.cpu > $1.cpu }) {
         "\($0.cpu.formatted(.number.precision(.fractionLength(1))))%"
@@ -119,6 +168,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
 
+        setupAwakeMenu()
+
         let menu = NSMenu()
         menu.delegate = self
         menu.addItem(topCPU.item)
@@ -130,7 +181,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.show(shown)
         }
         menu.addItem(fanController.item)
-        awakeItem.target = self
+        menu.addItem(powerMenu.item)
+        menu.addItem(storageMenu.item)
+        menu.addItem(networkMenu.item)
+        menu.addItem(.separator())
         menu.addItem(awakeItem)
         loginItem.target = self
         menu.addItem(loginItem)
@@ -151,6 +205,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         RunLoop.main.add(timer, forMode: .common)
     }
 
+    private func setupAwakeMenu() {
+        awakeMenu.autoenablesItems = false
+        for choice in awakeChoices {
+            let entry = NSMenuItem(title: choice.title, action: #selector(chooseAwake(_:)), keyEquivalent: "")
+            entry.target = self
+            entry.tag = choice.tag
+            awakeMenu.addItem(entry)
+        }
+        awakeItem.submenu = awakeMenu
+        refreshAwakeUI()
+    }
+
+    private func refreshAwakeUI() {
+        awakeItem.title = awakeMenuTitle(awake: keepAwake)
+        for entry in awakeMenu.items {
+            entry.state = entry.tag == activeAwakeTag ? .on : .off
+        }
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         fanController.stopSynchronously(keepAutoBoost: false)
     }
@@ -160,8 +233,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func update() {
+        if keepAwake.expireIfNeeded() {
+            activeAwakeTag = 0
+            refreshAwakeUI()
+            if let shown { show(shown) }
+        } else if isMainMenuOpen && keepAwake.isOn {
+            refreshAwakeUI()
+        }
+
         processSampler.refresh()
         fanController.tick(menuOpen: isMainMenuOpen)
+        networkMenu.tick(updateMenu: isMainMenuOpen)
+        if isMainMenuOpen {
+            powerMenu.refresh()
+            storageMenu.refresh()
+        }
         let stats = sampler.sample()
         if stats != shown { show(stats) }
     }
@@ -173,7 +259,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         button.image = image(for: stats, awake: keepAwake.isOn, fanFull: fanFull)
         var summary = columns(stats).map { "\($0.name) \($0.value)" }.joined(separator: "  ")
         if fanFull { summary = "Fan Full Power  " + summary }
-        if keepAwake.isOn { summary = "Keep Mac Awake on  " + summary }
+        if keepAwake.isOn {
+            let awakeSummary = keepAwake.remainingText().map { "Keep Mac Awake (\($0))  " } ?? "Keep Mac Awake on  "
+            summary = awakeSummary + summary
+        }
         button.toolTip = summary
         button.setAccessibilityLabel(summary)
     }
@@ -181,6 +270,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         isMainMenuOpen = true
         fanController.refreshMenu()
+        powerMenu.refresh()
+        storageMenu.refresh()
+        networkMenu.updateUI()
+        refreshAwakeUI()
         switch SMAppService.mainApp.status {
         case .enabled: loginItem.state = .on
         case .requiresApproval: loginItem.state = .mixed
@@ -192,9 +285,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         isMainMenuOpen = false
     }
 
-    @objc private func toggleAwake() {
-        keepAwake.toggle()
-        awakeItem.state = keepAwake.isOn ? .on : .off
+    @objc private func chooseAwake(_ sender: NSMenuItem) {
+        activeAwakeTag = sender.tag
+        if sender.tag == 0 {
+            keepAwake.turnOff()
+        } else if sender.tag < 0 {
+            keepAwake.turnOn(for: nil)
+        } else {
+            keepAwake.turnOn(for: TimeInterval(sender.tag))
+        }
+        refreshAwakeUI()
         if let shown { show(shown) }
     }
 
@@ -224,11 +324,15 @@ func sleepAssertions() -> Set<String> {
 
 func selfTest() {
     var awake = KeepAwake()
-    awake.toggle()
+    let t0 = Date(timeIntervalSinceReferenceDate: 1_000)
+    awake.turnOn(for: 1800, now: t0)
+    precondition(awake.isOn && awakeMenuTitle(awake: awake, now: t0) == "Keep Mac Awake (30m left)")
+    precondition(!awake.expireIfNeeded(now: t0.addingTimeInterval(1799)))
     Thread.sleep(forTimeInterval: 1)
     let held = sleepAssertions()
     precondition(held.isSuperset(of: ["PreventUserIdleDisplaySleep", "PreventUserIdleSystemSleep"]), "held: \(held)")
-    awake.toggle()
+    precondition(awake.expireIfNeeded(now: t0.addingTimeInterval(1800)))
+    precondition(!awake.isOn && awakeMenuTitle(awake: awake, now: t0) == "Keep Mac Awake")
     Thread.sleep(forTimeInterval: 1)
     precondition(sleepAssertions().isEmpty, "still held: \(sleepAssertions())")
 
@@ -254,6 +358,7 @@ func selfTest() {
     precondition(!image(for: Stats(cpu: 5), awake: true).isTemplate)
     precondition(!image(for: Stats(cpu: 5), awake: false, fanFull: true).isTemplate)
 
+    precondition(owlbarHelperVersion.range(of: #"^helper-[0-9a-f]{12}$"#, options: .regularExpression) != nil)
     precondition(MemoryLayout<SMCKeyData>.size == 80)
     precondition(decodeFourCC(fourCC("F0Ac")) == "F0Ac")
     precondition(decodeFloatLE(encodeFloatLE(5777.0)) == 5777.0)
@@ -269,10 +374,15 @@ func selfTest() {
     precondition(sudoersRule(username: "bad user") == nil)
     precondition(fanHelperInstallScript(sourcePath: "/tmp/Owlbar Fan", username: "alice")?.contains("'/tmp/Owlbar Fan'") == true)
     precondition(fanHelperInstallScript(sourcePath: "/tmp/OwlbarFan", username: "bad user") == nil)
-    precondition(!fanHelperNeedsInstall(installedVersion: "1.1.0", bundledVersion: "1.1.0", sudoAllowed: true))
-    precondition(fanHelperNeedsInstall(installedVersion: "1.0.0", bundledVersion: "1.1.0", sudoAllowed: true))
-    precondition(fanHelperNeedsInstall(installedVersion: "1.1.0", bundledVersion: "1.1.0", sudoAllowed: false))
-    precondition(fanHelperNeedsInstall(installedVersion: nil, bundledVersion: "1.1.0", sudoAllowed: false))
+    precondition(!fanHelperNeedsInstall(installedVersion: "helper-0123456789ab", bundledVersion: "helper-0123456789ab", sudoAllowed: true))
+    precondition(fanHelperNeedsInstall(installedVersion: "helper-000000000000", bundledVersion: "helper-0123456789ab", sudoAllowed: true))
+    precondition(fanHelperNeedsInstall(installedVersion: "helper-0123456789ab", bundledVersion: "helper-0123456789ab", sudoAllowed: false))
+    precondition(fanHelperNeedsInstall(installedVersion: nil, bundledVersion: "helper-0123456789ab", sudoAllowed: false))
+    precondition(normalizedAutoBoostTrigger(80) == 80 && normalizedAutoBoostTrigger(85) == 85 && normalizedAutoBoostTrigger(90) == 90)
+    precondition(normalizedAutoBoostTrigger(0) == 85 && normalizedAutoBoostTrigger(99) == 85)
+    precondition(autoBoostReleaseTemp(for: 80) == 65 && autoBoostReleaseTemp(for: 85) == 70 && autoBoostReleaseTemp(for: 90) == 75)
+    precondition(thermalStateLabel(.nominal) == "Nominal" && thermalStateLabel(.serious).contains("throttling"))
+
     let sampleFans = FanSnapshot(
         fans: [FanReading(index: 0, actual: 3316, min: 1350, max: 5777, target: 3306, mode: 0)],
         testMode: 0
@@ -285,6 +395,7 @@ func selfTest() {
     precondition(fanMenuTitle(snapshot: sampleFans, temperature: sampleTemp, mode: .autoBoost, state: .automatic).contains("Auto-Boost"))
     precondition(fanMenuTitle(snapshot: sampleFans, temperature: sampleTemp, mode: .autoBoost, state: .full).contains("Auto-Boost • Full"))
     precondition(fanMenuTitle(snapshot: sampleFans, temperature: sampleTemp, mode: .fullPower, state: .full).contains("Full Power"))
+    precondition(fanMenuTitle(snapshot: sampleFans, temperature: sampleTemp, mode: .automatic, state: .automatic, thermalState: .serious).contains("Throttling"))
     precondition(fanMenuTitle(snapshot: sampleFans, state: .starting) == "Fan: Turning on…")
     precondition(fanMenuTitle(snapshot: sampleFans, state: .stopping) == "Fan: Switching to Auto…")
 
@@ -297,30 +408,37 @@ func selfTest() {
         minimumHoldSeconds: 30,
         smoothingWindow: 4
     )
-    // A brief 1-second spike must not trigger boost.
     precondition(!boost.update(tempC: 60, now: 0))
     precondition(!boost.update(tempC: 92, now: 1))
     precondition(!boost.update(tempC: 62, now: 2))
-    // Sustained heat >= 85 C triggers after 6s once smoothed average crosses 85 C.
     precondition(!boost.update(tempC: 88, now: 10))
     precondition(!boost.update(tempC: 88, now: 11))
     precondition(!boost.update(tempC: 88, now: 12))
-    precondition(!boost.update(tempC: 88, now: 13)) // smoothed == 88, hotSince = 13
-    precondition(!boost.update(tempC: 88, now: 18)) // 5s < 6s
-    precondition(boost.update(tempC: 88, now: 19))  // 6s -> boost ON at t=19
-    // Cooling below 70 C before the 30s minimum hold must keep boost ON.
+    precondition(!boost.update(tempC: 88, now: 13))
+    precondition(!boost.update(tempC: 88, now: 18))
+    precondition(boost.update(tempC: 88, now: 19))
     for second in 20...30 {
         precondition(boost.update(tempC: 60, now: Double(second)))
     }
-    // At 75 C (inside 70..85 hysteresis band) after hold time, boost must stay ON.
     for second in 48...55 {
         precondition(boost.update(tempC: 75, now: Double(second)))
     }
-    // Cooling <= 70 C after 30s hold releases after 3s confirmation.
-    precondition(boost.update(tempC: 65, now: 60)) // avg = 72.5
-    precondition(boost.update(tempC: 65, now: 61)) // avg = 70.0 -> coolSince = 61
-    precondition(boost.update(tempC: 65, now: 63)) // 2s < 3s
-    precondition(!boost.update(tempC: 65, now: 64)) // 3s -> boost OFF
+    precondition(boost.update(tempC: 65, now: 60))
+    precondition(boost.update(tempC: 65, now: 61))
+    precondition(boost.update(tempC: 65, now: 63))
+    precondition(!boost.update(tempC: 65, now: 64))
+
+    // Power, Storage/Swap, and Network pure helpers.
+    precondition(batteryHealthPercent(nominalCapacity: 7869, rawMaxCapacity: 7625, designCapacity: 8579) == 91)
+    precondition(batteryHealthPercent(nominalCapacity: nil, rawMaxCapacity: 8579, designCapacity: 8579) == 100)
+    precondition(batteryHealthPercent(nominalCapacity: 9000, rawMaxCapacity: nil, designCapacity: 8579) == 100)
+    precondition(batteryHealthPercent(nominalCapacity: 7869, rawMaxCapacity: nil, designCapacity: 0) == nil)
+    precondition(formatDuration(minutes: 95) == "1h 35m" && formatDuration(minutes: 60) == "1h" && formatDuration(minutes: 30) == "30m")
+    precondition(formatNetworkRate(0) == "0 KB/s" && formatNetworkRate(1_500_000) == "1.5 MB/s")
+    let pickedIP = selectPrimaryIP(from: [("en13", "169.254.114.59"), ("en5", "10.0.0.5"), ("en0", "192.168.1.102")])
+    precondition(pickedIP?.interface == "en0" && pickedIP?.ip == "192.168.1.102")
+    let fallbackIP = selectPrimaryIP(from: [("en13", "169.254.114.59"), ("en4", "10.0.0.4")])
+    precondition(fallbackIP?.interface == "en4" && fallbackIP?.ip == "10.0.0.4")
 
     precondition(isNewer("1.10.0", than: "1.9.0") && !isNewer("1.0.0", than: "1.0.0"))
     precondition(releaseVersion(fromTag: "v1.2.0") == "1.2.0" && releaseVersion(fromTag: "1.2.0") == nil && releaseVersion(fromTag: "v1.2; rm") == nil)
@@ -376,7 +494,6 @@ func selfTest() {
     precondition(workerStopped && workerGone)
 
     let helperURL = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/OwlbarFan")
-    let expectedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
     func runHelper(_ arguments: [String]) -> (status: Int32, output: String) {
         let process = Process()
         let out = Pipe()
@@ -391,7 +508,7 @@ func selfTest() {
         return (process.terminationStatus, text)
     }
     let versionCheck = runHelper(["version"])
-    precondition(versionCheck.status == 0 && versionCheck.output == expectedVersion, "helper version: \(versionCheck)")
+    precondition(versionCheck.status == 0 && versionCheck.output == owlbarHelperVersion, "helper version: \(versionCheck)")
     precondition(runHelper(["bogus"]).status == 2)
     if geteuid() != 0 {
         let unprivileged = runHelper(["auto"])
@@ -411,6 +528,14 @@ func selfTest() {
         if let cpu = tempSnapshot.cpu { precondition((10...130).contains(cpu), "bad cpu temp: \(cpu)") }
         if let gpu = tempSnapshot.gpu { precondition((10...130).contains(gpu), "bad gpu temp: \(gpu)") }
     }
+    let powerSnapshot = readPowerSnapshot(smc: smc)
+    if let powerSnapshot, let pct = powerSnapshot.batteryPercent {
+        precondition((0...100).contains(pct), "bad battery: \(powerSnapshot)")
+    }
+    let storageSnapshot = readStorageSwapSnapshot()
+    precondition(storageSnapshot.map { $0.totalBytes > 0 && $0.freeBytes >= 0 } == true, "bad storage: \(String(describing: storageSnapshot))")
+    let netSampler = NetworkSampler()
+    netSampler.refresh()
 
     let sampler = Sampler()
     _ = sampler.sample()
@@ -421,7 +546,10 @@ func selfTest() {
     }
     let fanLog = fanSnapshot.map { $0.fans.map { "F\($0.index)=\(Int($0.actual.rounded()))/\(Int($0.max.rounded()))" }.joined(separator: ",") } ?? "none"
     let tempLog = fanTemperatureLine(tempSnapshot) ?? "none"
-    print("self-test ok: \(live) fans: \(fanLog) temps: \(tempLog) gpuClients: \(gpuClients.count)")
+    let powerLog = powerMenuTitle(powerSnapshot)
+    let storageLog = storageMenuTitle(storageSnapshot)
+    let ipLog = netSampler.snapshot.primaryIP ?? "none"
+    print("self-test ok: \(live) fans: \(fanLog) temps: \(tempLog) | \(powerLog) | \(storageLog) | ip: \(ipLog) | helper: \(owlbarHelperVersion)")
 }
 
 if CommandLine.arguments.contains("--self-test") {
